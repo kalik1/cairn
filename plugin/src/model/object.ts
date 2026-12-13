@@ -48,6 +48,9 @@ export interface StoreInfo {
 const podReady = (p: Obj) =>
   p.status?.phase === 'Running' && !p.metadata.deletionTimestamp && arr(p.status?.containerStatuses).every((c: any) => c.ready);
 
+/** The Service Rook puts in front of a store's gateways (ports named `http` and `https`). */
+export const rgwServiceName = (storeName: string) => `rook-ceph-rgw-${storeName}`;
+
 export function rgwPods(storeName: string, pods: Obj[]): Obj[] {
   return pods.filter(p => p.metadata.labels?.app === 'rook-ceph-rgw' && p.metadata.labels?.rook_object_store === storeName);
 }

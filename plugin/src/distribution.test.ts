@@ -7,9 +7,16 @@ import path from 'path';
 // with the plugin (k4all v2.7.0 and later). It must apply on any cluster,
 // whatever namespace Rook runs in: cluster-wide roles only, no binding.
 
+interface Rule {
+  apiGroups: string[];
+  resources: string[];
+  verbs: string[];
+}
+
 interface K8sObject {
   kind: string;
   metadata: { name: string; namespace?: string };
+  rules?: Rule[];
 }
 
 const rbac = (yaml.loadAll(fs.readFileSync(path.resolve('..', 'distribution', 'rbac.yaml'), 'utf8')) as K8sObject[]).filter(
@@ -25,5 +32,29 @@ describe('cairn-cluster.yaml', () => {
 
   it('holds nothing namespaced and no binding', () => {
     expect(rbac.filter(o => o.metadata.namespace || o.kind !== 'ClusterRole').map(o => `${o.kind}/${o.metadata.name}`)).toEqual([]);
+  });
+});
+
+/** The verbs a role's own rules grant on a resource of an API group. */
+const verbs = (role: string, group: string, resource: string) => {
+  const rules = rbac.find(o => o.kind === 'ClusterRole' && o.metadata.name === role)?.rules ?? [];
+  const out = rules.filter(r => r.apiGroups.includes(group) && (r.resources.includes(resource) || r.resources.includes('*'))).flatMap(r => r.verbs);
+  return [...new Set(out)].sort();
+};
+
+describe('Exposures (Ingresses)', () => {
+  it('cairn-viewer reads Ingresses and IngressClasses', () => {
+    expect(verbs('cairn-viewer', 'networking.k8s.io', 'ingresses')).toEqual(['get', 'list', 'watch']);
+    expect(verbs('cairn-viewer', 'networking.k8s.io', 'ingressclasses')).toEqual(['get', 'list', 'watch']);
+  });
+
+  it('cairn-admin, bound in the Rook namespace, writes Ingresses', () => {
+    expect(verbs('cairn-admin', 'networking.k8s.io', 'ingresses')).toEqual(['create', 'delete', 'patch', 'update']);
+  });
+
+  it('no cluster-wide role writes Ingresses: an editor could publish any Service', () => {
+    for (const role of ['cairn-viewer', 'cairn-editor', 'cairn-editor-rules'])
+      expect(verbs(role, 'networking.k8s.io', 'ingresses').filter(v => !['get', 'list', 'watch'].includes(v))).toEqual([]);
+    expect(verbs('cairn-admin', 'networking.k8s.io', 'ingressclasses')).toEqual([]);
   });
 });

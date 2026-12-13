@@ -1,5 +1,6 @@
 /*
- * One object store: gateways and endpoints on the band, then tabs for
+ * One object store: gateways, the Cluster endpoint and the Exposed
+ * endpoint (with Expose) on the band, then tabs for
  * the overview (pools, Rook resource, gateway pods), users (resources and
  * radosgw users, keys on request), buckets (radosgw-admin bucket stats) and
  * bucket claims.
@@ -10,14 +11,17 @@ import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import React from 'react';
 import { useCeph } from '../../api/ceph';
+import { ingressAttrs } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { deleteStore, deleteUser } from '../../api/objectOps';
 import { rookAttrs, useCan } from '../../api/permissions';
+import { exposeBlocker, storeExposures } from '../../model/exposure';
 import { bytes, count, pct, plural } from '../../model/format';
 import {
   Bucket,
   claimForBucket,
   Quota,
+  rgwServiceName,
   storeClaims,
   storeClasses,
   storeDeleteBlockers,
@@ -37,7 +41,7 @@ import { Mark, StateLabel } from '../../ui/Mark';
 import { useTokens } from '../../ui/useTokens';
 import { Conditions, PhaseLabel, PodList, podState } from '../cephfs/formkit';
 import { Go } from '../cephfs/fsParts';
-import { openCreateUser } from './objDialogs';
+import { openCreateUser, openExpose } from './objDialogs';
 import { ClaimsPanel, ClassesPanel } from './ObjectView';
 import { KeyCount, ShowKeys, StoreLive, useStoreLive } from './objParts';
 
@@ -154,19 +158,19 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
             })}
             {!info.pods.length && <Box sx={{ fontSize: 13, color: t.basaltMuted }}>No gateway pod yet: Rook starts them once the pools and the zone exist.</Box>}
           </Box>
-          <Box sx={{ fontSize: 13 }}>
-            <Box component="span" sx={{ color: t.basaltMuted }}>
-              Endpoint{' '}
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, minmax(0, 1fr))' }, gap: 2, fontSize: 13 }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ color: t.basaltMuted, fontSize: 12.5, mb: 0.25 }}>Cluster endpoint</Box>
+              {info.endpoints.length ? (
+                <Box sx={{ fontFamily: t.font.mono, overflowWrap: 'anywhere' }}>{info.endpoints.join(', ')}</Box>
+              ) : (
+                <Box sx={{ color: t.basaltMuted }}>Not reported yet</Box>
+              )}
             </Box>
-            {info.endpoints.length ? (
-              <Box component="span" sx={{ fontFamily: t.font.mono }}>
-                {info.endpoints.join(', ')}
-              </Box>
-            ) : (
-              <Box component="span" sx={{ color: t.basaltMuted }}>
-                not reported yet
-              </Box>
-            )}
+            <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ color: t.basaltMuted, fontSize: 12.5, mb: 0.25 }}>Exposed endpoint</Box>
+              <ExposedEndpoint store={store} deleting={deleting} />
+            </Box>
           </Box>
           <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: 2, pt: 1.5, borderTop: `1px solid ${t.basaltEdge}` }}>
             <Figure onBand value={live.buckets ? count(live.buckets.length) : '—'} label="buckets" />
@@ -194,6 +198,45 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
       {current === 'buckets' && <BucketsTab store={store} live={live} />}
       {current === 'claims' && <ClaimsTab store={store} />}
     </Page>
+  );
+}
+
+/* ---------------------------------------------------------- the Exposure */
+
+/** On the dark band: light text in both themes, readable when disabled. */
+const BAND_ACTION = {
+  color: '#E8EEF1',
+  borderColor: 'rgba(232,238,241,0.35)',
+  '&:hover': { borderColor: '#E8EEF1', background: 'rgba(255,255,255,0.06)' },
+  '&.Mui-disabled': { color: 'rgba(232,238,241,0.4)', borderColor: 'rgba(232,238,241,0.15)' },
+};
+
+/** The store's Exposed endpoints, or the Expose action when Cairn has not exposed it. */
+function ExposedEndpoint({ store, deleting }: { store: Obj; deleting: boolean }) {
+  const kube = useKube();
+  const t = useTokens();
+  const ns = store.metadata.namespace ?? kube.ns;
+  const canCreate = useCan(ingressAttrs('create', ns));
+  const list = kube.ingresses;
+  if (list.forbidden) return <Box sx={{ color: t.basaltMuted }}>Unknown: your role does not allow listing Ingresses in {ns}</Box>;
+  if (!list.loaded) return <Box sx={{ color: t.basaltMuted }}>Reading Ingresses…</Box>;
+  const exposed = storeExposures(store, list.items);
+  if (exposed.length)
+    return <Box sx={{ fontFamily: t.font.mono, overflowWrap: 'anywhere' }}>{exposed.flatMap(x => x.endpoints).join(', ')}</Box>;
+  const reason = deleting
+    ? 'Rook is deleting it'
+    : !canCreate
+    ? `Your role does not allow creating Ingresses in ${ns}: it takes cairn-admin there`
+    : exposeBlocker(store, list.items);
+  return (
+    <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap' }}>
+      <Box component="span" sx={{ color: t.basaltMuted }}>
+        None: reachable only inside the cluster
+      </Box>
+      <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={reason} sx={BAND_ACTION}>
+        Expose
+      </Action>
+    </Box>
   );
 }
 
@@ -248,7 +291,7 @@ function OverviewTab({ store }: { store: Obj }) {
               ['State', <PhaseLabel key="p" phase={info.phase} missing="Creating" />],
               ['Gateways', `${gw.instances ?? 1}${gw.port ? `, port ${gw.port}` : ''}${gw.securePort ? `, TLS ${gw.securePort}` : ''}`],
               ['Resources', resWords(gw.resources)],
-              ['Service', <Mono key="s">{`rook-ceph-rgw-${store.metadata.name}`}</Mono>],
+              ['Service', <Mono key="s">{rgwServiceName(store.metadata.name)}</Mono>],
               ['Zone', info.zone || 'Its own realm, zone group and zone'],
               ['On delete', store.spec?.preservePoolsOnDelete ? 'Keep the pools' : 'Delete the pools'],
               ['Created', <When key="c" at={store.metadata.creationTimestamp} />],

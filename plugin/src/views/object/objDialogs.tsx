@@ -1,12 +1,15 @@
 /*
  * Create an object store, a user, a bucket StorageClass and a bucket
- * claim: forms that hand the object to the change preview.
+ * claim, and expose a store: forms that hand the object to the change
+ * preview.
  */
 
 import Box from '@mui/material/Box';
 import React from 'react';
+import { exposeStore, useExposureContext } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { createBucketClass, createClaim, createStore, createUser } from '../../api/objectOps';
+import { exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
 import {
   bucketClaimObj,
   bucketClassObj,
@@ -16,6 +19,7 @@ import {
   nameProblem,
   objectStoreCR,
   objectUserCR,
+  rgwServiceName,
   storeClasses,
   StoreForm,
   storeFormProblems,
@@ -26,11 +30,13 @@ import {
 } from '../../model/object';
 import { Obj } from '../../model/types';
 import { Check, Choice, Field, FormDialog, FormSection, NumField, openForm, Row, useOsdHosts } from '../cephfs/formkit';
+import { ExposeFields } from './ExposeFields';
 
 export const openCreateStore = () => openForm(close => <CreateStoreDialog close={close} />);
 export const openCreateUser = (store?: string) => openForm(close => <CreateUserDialog close={close} store={store} />);
 export const openCreateClass = (store?: string) => openForm(close => <CreateClassDialog close={close} store={store} />);
 export const openCreateClaim = (store?: string) => openForm(close => <CreateClaimDialog close={close} store={store} />);
+export const openExpose = (store: Obj) => openForm(close => <ExposeDialog close={close} store={store} />);
 
 function CreateStoreDialog({ close }: { close: () => void }) {
   const kube = useKube();
@@ -55,7 +61,7 @@ function CreateStoreDialog({ close }: { close: () => void }) {
       wide
     >
       <Row>
-        <Field label="Name" name="store-name" value={f.name} onChange={name => set({ name })} problem={problems.name} help={f.name ? `Service rook-ceph-rgw-${f.name}, pools ${f.name}.rgw.*` : 'Lowercase, like s3'} />
+        <Field label="Name" name="store-name" value={f.name} onChange={name => set({ name })} problem={problems.name} help={f.name ? `Service ${rgwServiceName(f.name)}, pools ${f.name}.rgw.*` : 'Lowercase, like s3'} />
         <Choice
           label="Failure domain"
           value={f.failureDomain}
@@ -106,6 +112,29 @@ function CreateStoreDialog({ close }: { close: () => void }) {
         checked={f.preservePools}
         onChange={preservePools => set({ preservePools })}
       />
+    </FormDialog>
+  );
+}
+
+function ExposeDialog({ close, store }: { close: () => void; store: Obj }) {
+  const n = store.metadata.name;
+  const ctx = useExposureContext({ name: n, namespace: store.metadata.namespace ?? '' });
+  const [form, setForm] = React.useState(NEW_EXPOSURE);
+  const [tried, setTried] = React.useState(false);
+  const view = exposureView(form, ctx);
+  const submit = async () => {
+    setTried(true);
+    if (Object.keys(view.problems).length) return;
+    if (await exposeStore(store, view.choice)) close();
+  };
+  return (
+    <FormDialog
+      title={`Expose ${n}`}
+      intro={`An Exposure makes ${n} reachable from outside the cluster: the ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(n)} that the store owns. Bucket claims and users keep the Cluster endpoint.`}
+      onClose={close}
+      onSubmit={submit}
+    >
+      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} />
     </FormDialog>
   );
 }
