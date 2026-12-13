@@ -1,12 +1,21 @@
+import { cleanForDiff } from './diff';
 import {
+  changeConsequences,
+  changeForm,
   exposeBlocker,
   exposeConsequences,
   exposeOnCreateBlocker,
+  Exposure,
   ExposureContext,
+  ExposureForm,
   exposureIngress,
+  exposureUpdate,
   exposureView,
   k4allIngress,
   NEW_EXPOSURE,
+  removeConsequences,
+  staleHost,
+  storeDeleteConsequences,
   storeEndpoints,
   storeExposures,
 } from './exposure';
@@ -14,15 +23,19 @@ import {
   ARGO_INGRESS,
   CAIRN_INGRESS,
   CREATED_STORE,
+  HAND_MADE_INGRESS,
   HEADLAMP_INGRESS,
   HTTPS_ONLY_STORE,
   K4ALL_CLASSES,
   K4ALL_INGRESSES,
   NGINX_CLASSES,
   OTHER_STORE_INGRESS,
+  SHARED_INGRESS,
   STORE,
 } from './exposure.fixtures';
 import { DEFAULT_STORE_FORM, objectStoreCR } from './object';
+import { jsonPatch } from './patch';
+import { Obj } from './types';
 
 const TEST_STORE = { name: 'test-store', namespace: 'rook-ceph' };
 
@@ -204,6 +217,38 @@ describe('the Ingress Expose creates', () => {
   });
 });
 
+describe('extra annotations', () => {
+  const rows = (...kv: [string, string][]) => kv.map(([key, value]) => ({ key, value }));
+  const view = (annotations: { key: string; value: string }[]) => exposureView({ ...NEW_EXPOSURE, annotations }, onK4all());
+
+  it('start empty', () => {
+    expect(NEW_EXPOSURE.annotations).toEqual([]);
+    expect(view([]).choice.annotations).toEqual({});
+  });
+
+  it('go on the Ingress Expose creates, so the preview shows the final Ingress', () => {
+    const { choice } = view(rows(['traefik.ingress.kubernetes.io/router.middlewares', 'rook-ceph-limits@kubernetescrd'], ['team.example.org/owner', 'storage']));
+    expect(exposureIngress(STORE, choice).metadata.annotations).toEqual({
+      'traefik.ingress.kubernetes.io/router.middlewares': 'rook-ceph-limits@kubernetescrd',
+      'team.example.org/owner': 'storage',
+    });
+  });
+
+  it('skip empty rows and keep an empty value', () => {
+    expect(view(rows(['', ''], ['team.example.org/owner', ''], [' ', ' '])).choice.annotations).toEqual({ 'team.example.org/owner': '' });
+    expect(view(rows(['', ''])).problems).toEqual({});
+  });
+
+  it('refuse a key that is not a Kubernetes annotation key, or listed twice, and say why', () => {
+    const p = view(rows(['team.example.org/owner', 'a'], ['Bad Key', 'b'], ['team.example.org/owner', 'c'], ['', 'd'], ['-x.example.org/y', 'e'])).problems.annotations;
+    expect(p?.[0]).toBeUndefined();
+    expect(p?.[1]).toMatch(/letters, digits/i);
+    expect(p?.[2]).toMatch(/twice/i);
+    expect(p?.[3]).toMatch(/key/i);
+    expect(p?.[4]).toMatch(/prefix/i);
+  });
+});
+
 describe('the Exposures of a store', () => {
   const inNs = [OTHER_STORE_INGRESS, CAIRN_INGRESS];
 
@@ -223,13 +268,190 @@ describe('the Exposures of a store', () => {
     expect(storeExposures(STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS])).toEqual([]);
   });
 
-  it('ignores an Ingress owned by an earlier store of the same name', () => {
+  it("does not count an Ingress owned by an earlier store of the same name as Cairn's", () => {
     const stale = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, ownerReferences: [{ ...CAIRN_INGRESS.metadata.ownerReferences![0], uid: 'gone' }] } };
-    expect(storeExposures(STORE, [stale])).toEqual([]);
+    expect(storeExposures(STORE, [stale]).map(x => x.kind)).toEqual(['handMade']);
+  });
+
+  it("lists every Ingress of the store's namespace that routes to its Service: Cairn's, made by hand, shared", () => {
+    const xs = storeExposures(STORE, [SHARED_INGRESS, ...K4ALL_INGRESSES, HAND_MADE_INGRESS, ...inNs]);
+    expect(xs.map(x => [x.ingress.metadata.name, x.kind])).toEqual([
+      ['s3-test-store', 'cairn'],
+      ['s3-public', 'handMade'],
+      ['storage-tools', 'shared'],
+    ]);
+  });
+
+  it('gives each one the host and the Exposed endpoints of the paths to the store, whatever the backend port', () => {
+    const [, handMade, shared] = storeExposures(STORE, [CAIRN_INGRESS, HAND_MADE_INGRESS, SHARED_INGRESS]);
+    expect(handMade).toMatchObject({ host: 's3.example.org', className: 'traefik', endpoints: ['http://s3.example.org', 'https://s3.example.org'] });
+    expect(shared).toMatchObject({ host: 'tools.example.org', endpoints: ['http://tools.example.org/s3', 'https://tools.example.org/s3'] });
+  });
+
+  it('counts a default backend: to the store it is an Exposure, to another Service it makes the Ingress shared', () => {
+    const svc = (name: string) => ({ service: { name, port: { name: 'http' } } });
+    const catchAll = { ...HAND_MADE_INGRESS, spec: { ingressClassName: 'traefik', defaultBackend: svc('rook-ceph-rgw-test-store') } };
+    expect(storeExposures(STORE, [catchAll])).toMatchObject([{ kind: 'handMade', host: '', endpoints: ['http://192.0.2.10', 'https://192.0.2.10'] }]);
+    const fallback = { ...HAND_MADE_INGRESS, spec: { ...HAND_MADE_INGRESS.spec, defaultBackend: svc('rook-ceph-mgr-dashboard') } };
+    expect(storeExposures(STORE, [fallback]).map(x => x.kind)).toEqual(['shared']);
+  });
+
+  it("is read-only once Cairn's Ingress also routes to another Service: Cairn never breaks a shared Ingress", () => {
+    const edited = { ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, rules: [...CAIRN_INGRESS.spec.rules, ...SHARED_INGRESS.spec.rules] } };
+    expect(storeExposures(STORE, [edited]).map(x => x.kind)).toEqual(['shared']);
   });
 
   it('ignores an Ingress in another namespace', () => {
     expect(storeExposures(STORE, [{ ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, namespace: 'apps' } }])).toEqual([]);
+  });
+});
+
+describe('changing an Exposure', () => {
+  const exposureOf = (ing: Obj): Exposure => storeExposures(STORE, [ing])[0];
+  /* Cairn's Exposure after someone added a Traefik middleware to it with kubectl. */
+  const MIDDLEWARE = 'traefik.ingress.kubernetes.io/router.middlewares';
+  const annotated: Obj = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, annotations: { [MIDDLEWARE]: 'rook-ceph-limits@kubernetescrd' } } };
+  /* The patch Change sends: what applyChange computes from the Ingress before and after (the dialog passes the Ingress as `changing`). */
+  const patchOf = (x: Exposure, f: ExposureForm, ctx = onK4all()) =>
+    jsonPatch(cleanForDiff(x.ingress), cleanForDiff(exposureUpdate(x, exposureView(f, { ...ctx, changing: x.ingress }).choice)));
+  const ruleTo = (host: string, port: Record<string, unknown>) => ({
+    host,
+    http: { paths: [{ backend: { service: { name: 'rook-ceph-rgw-test-store', port } }, path: '/', pathType: 'Prefix' }] },
+  });
+
+  it('starts from the Exposure: its class, its host and its annotations', () => {
+    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: null, host: 's3-test-store.192.0.2.10.nip.io', annotations: [] });
+    expect(exposureView(changeForm(exposureOf(CAIRN_INGRESS)), offK4all({ changing: CAIRN_INGRESS })).choice.className).toBe('traefik');
+    expect(changeForm(exposureOf(HAND_MADE_INGRESS)).annotations).toEqual([
+      { key: 'cert-manager.io/cluster-issuer', value: 'lab-ca' },
+      { key: 'team.example.org/owner', value: 'storage' },
+    ]);
+    expect(changeForm(exposureOf(CAIRN_INGRESS), 's3-test-store.192.0.2.20.nip.io').host).toBe('s3-test-store.192.0.2.20.nip.io');
+  });
+
+  it('does not warn that the Exposure being changed uses its own host', () => {
+    const x = exposureOf(CAIRN_INGRESS);
+    const all = [...K4ALL_INGRESSES, CAIRN_INGRESS];
+    expect(exposureView(changeForm(x), onK4all({ allIngresses: all, changing: CAIRN_INGRESS })).warnings).toEqual([]);
+    expect(exposureView(changeForm(x), onK4all({ allIngresses: all })).warnings).toEqual([expect.stringContaining('rook-ceph/s3-test-store')]);
+  });
+
+  it("does not call the certificate the controller's own when the Ingress has a TLS section", () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    expect(exposureView(changeForm(x), onK4all({ changing: x.ingress })).notes).toEqual([]);
+    expect(exposureView(changeForm(exposureOf(CAIRN_INGRESS)), onK4all({ changing: CAIRN_INGRESS })).notes).toHaveLength(1);
+  });
+
+  it('changes nothing when nothing was edited', () => {
+    expect(patchOf(exposureOf(annotated), changeForm(exposureOf(annotated)))).toEqual([]);
+    expect(patchOf(exposureOf(HAND_MADE_INGRESS), changeForm(exposureOf(HAND_MADE_INGRESS)))).toEqual([]);
+  });
+
+  it('patches the host with a test, and keeps the annotations added by hand', () => {
+    const x = exposureOf(annotated);
+    expect(patchOf(x, { ...changeForm(x), host: 's3.example.org' })).toEqual([
+      { op: 'test', path: '/spec/rules', value: [ruleTo('s3-test-store.192.0.2.10.nip.io', { name: 'http' })] },
+      { op: 'replace', path: '/spec/rules', value: [ruleTo('s3.example.org', { name: 'http' })] },
+    ]);
+  });
+
+  it("keeps the Exposure's class among the choices when the cluster does not list it", () => {
+    const v = exposureView(changeForm(exposureOf(CAIRN_INGRESS)), offK4all({ changing: CAIRN_INGRESS }));
+    expect(v.classes.map(c => c.name)).toEqual(['nginx', 'traefik']);
+    expect(v.choice.className).toBe('traefik');
+    expect(v.problems).toEqual({});
+  });
+
+  it('leaves an Ingress without a class without one, unless the user picks one', () => {
+    const classless = { ...HAND_MADE_INGRESS, spec: { tls: HAND_MADE_INGRESS.spec.tls, rules: HAND_MADE_INGRESS.spec.rules } };
+    const x = exposureOf(classless);
+    const v = exposureView(changeForm(x), onK4all({ classes: null, changing: classless }));
+    expect(v.problems).toEqual({});
+    expect(v.choice.className).toBe('');
+    expect(patchOf(x, changeForm(x))).toEqual([]);
+    expect(patchOf(x, { ...changeForm(x), host: 's3.example.net' }).map(o => o.path)).not.toContain('/spec/ingressClassName');
+    expect(patchOf(x, { ...changeForm(x), className: 'traefik' })).toEqual([{ op: 'add', path: '/spec/ingressClassName', value: 'traefik' }]);
+  });
+
+  it('patches the class alone when only the class changes', () => {
+    const x = exposureOf(CAIRN_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), className: 'nginx' })).toEqual([
+      { op: 'test', path: '/spec/ingressClassName', value: 'traefik' },
+      { op: 'replace', path: '/spec/ingressClassName', value: 'nginx' },
+    ]);
+  });
+
+  it('moves the host of a TLS section and of a wildcard rule with it, and keeps the backend port', () => {
+    const wildcard = { ...HAND_MADE_INGRESS, spec: { ...HAND_MADE_INGRESS.spec, rules: [...HAND_MADE_INGRESS.spec.rules, ruleTo('*.s3.example.org', { number: 80 })] } };
+    const x = exposureOf(wildcard);
+    const after = exposureUpdate(x, exposureView({ ...changeForm(x), host: 's3.example.net' }, offK4all()).choice);
+    expect(after.spec.rules).toEqual([ruleTo('s3.example.net', { number: 80 }), ruleTo('*.s3.example.net', { number: 80 })]);
+    expect(after.spec.tls).toEqual([{ hosts: ['s3.example.net'], secretName: 's3-public-tls' }]);
+    expect(after.metadata.annotations).toEqual(HAND_MADE_INGRESS.metadata.annotations);
+  });
+
+  it("patches only the annotations the user edited: the user's value wins, a removed row is removed", () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    const f = {
+      ...changeForm(x),
+      annotations: [
+        { key: 'team.example.org/owner', value: 'platform' },
+        { key: MIDDLEWARE, value: 'rook-ceph-limits@kubernetescrd' },
+      ],
+    };
+    expect(patchOf(x, f, offK4all())).toEqual([
+      { op: 'test', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' },
+      { op: 'remove', path: '/metadata/annotations/cert-manager.io~1cluster-issuer' },
+      { op: 'test', path: '/metadata/annotations/team.example.org~1owner', value: 'storage' },
+      { op: 'replace', path: '/metadata/annotations/team.example.org~1owner', value: 'platform' },
+      { op: 'add', path: '/metadata/annotations/traefik.ingress.kubernetes.io~1router.middlewares', value: 'rook-ceph-limits@kubernetescrd' },
+    ]);
+  });
+
+  it('gives an Ingress without annotations the ones listed', () => {
+    const x = exposureOf(CAIRN_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), annotations: [{ key: 'team.example.org/owner', value: 'storage' }] })).toEqual([
+      { op: 'add', path: '/metadata/annotations', value: { 'team.example.org/owner': 'storage' } },
+    ]);
+  });
+});
+
+describe('a nip.io host with an old address', () => {
+  const k4all = k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES });
+  const hosted = (host: string, className = 'traefik') =>
+    storeExposures(STORE, [{ ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, ingressClassName: className, rules: [{ ...CAIRN_INGRESS.spec.rules[0], host }] } }])[0];
+
+  it("raises a warning when the address differs from k4all's ingress address, and proposes the host with the current one", () => {
+    const stale = staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4all);
+    expect(stale?.host).toBe('s3-test-store.192.0.2.10.nip.io');
+    expect(stale?.text).toMatch(/192\.0\.2\.9\b.*192\.0\.2\.10/);
+    expect(stale?.text).toMatch(/does not change it on its own/);
+  });
+
+  it('proposes the current address whatever the class', () => {
+    expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io', 'nginx'), 'test-store', k4all)?.host).toBe('s3-test-store.192.0.2.10.nip.io');
+  });
+
+  it("is quiet when the address is k4all's, when the address is unknown or off k4all", () => {
+    expect(staleHost(hosted('s3-test-store.192.0.2.10.nip.io'), 'test-store', k4all)).toBeNull();
+    expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4allIngress({ k4all: true, ingresses: [] }))).toBeNull();
+    expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4allIngress({ k4all: false, ingresses: [] }))).toBeNull();
+  });
+
+  it('looks only at hosts of the form s3-<store>.<IPv4>.nip.io', () => {
+    for (const h of ['s3.example.org', 'tools.192.0.2.9.nip.io', 's3-other.192.0.2.9.nip.io', 's3-test-store.192.0.2.999.nip.io'])
+      expect(staleHost(hosted(h), 'test-store', k4all)).toBeNull();
+  });
+
+  it('"Update host" opens Change with the current address, and Change moves only the host', () => {
+    const x = hosted('s3-test-store.192.0.2.9.nip.io');
+    const f = changeForm(x, staleHost(x, 'test-store', k4all)?.host);
+    const after = exposureUpdate(x, exposureView(f, onK4all({ changing: x.ingress })).choice);
+    expect(jsonPatch(cleanForDiff(x.ingress), cleanForDiff(after)).map(o => [o.op, o.path])).toEqual([
+      ['test', '/spec/rules'],
+      ['replace', '/spec/rules'],
+    ]);
+    expect(after.spec.rules[0].host).toBe('s3-test-store.192.0.2.10.nip.io');
   });
 });
 
@@ -278,6 +500,61 @@ describe('what Expose means, for the change preview', () => {
   it('says where a nip.io host resolves', () => {
     expect(lines).toMatch(/nip\.io resolves .* to 192\.0\.2\.10/);
     expect(exposeConsequences(STORE, { className: 'nginx', host: 's3.example.org' }).join('\n')).not.toMatch(/nip\.io/);
+  });
+});
+
+describe('what Change and Remove mean, for the change preview', () => {
+  const [cairn, handMade] = storeExposures(STORE, [CAIRN_INGRESS, HAND_MADE_INGRESS]);
+  const changed = (x: Exposure, f: Partial<ExposureForm>) =>
+    changeConsequences(STORE, x, exposureView({ ...changeForm(x), ...f }, offK4all({ classes: K4ALL_CLASSES, changing: x.ingress })).choice).join('\n');
+
+  it('says which Exposed endpoints a host change gives and takes away', () => {
+    const lines = changed(cairn, { host: 's3.example.org' });
+    expect(lines).toContain('http://s3.example.org and https://s3.example.org');
+    expect(lines).toMatch(/clients .*s3-test-store\.192\.0\.2\.10\.nip\.io/i);
+  });
+
+  it('says which controller serves it after a class change', () => {
+    expect(changed(cairn, { className: 'nginx' })).toMatch(/class nginx .* instead of traefik/);
+    expect(changed(cairn, { className: 'nginx' })).not.toMatch(/instead of http/);
+  });
+
+  it('says that the TLS section follows the host, and that an Ingress made by hand keeps everything else', () => {
+    const lines = changed(handMade, { host: 's3.example.net' });
+    expect(lines).toMatch(/TLS section .*s3\.example\.net/);
+    expect(lines).toContain('s3-public-tls');
+    expect(lines).toMatch(/made by hand/i);
+    expect(changed(cairn, { host: 's3.example.net' })).not.toMatch(/TLS section/);
+  });
+
+  it('says Remove takes the Exposed endpoints away, keeps the store and its Cluster endpoint, and leaves the TLS Secret', () => {
+    const cairnLines = removeConsequences(STORE, cairn).join('\n');
+    expect(cairnLines).toContain('http://s3-test-store.192.0.2.10.nip.io and https://s3-test-store.192.0.2.10.nip.io');
+    expect(cairnLines).toContain('Cluster endpoint http://rook-ceph-rgw-test-store.rook-ceph.svc:80');
+    expect(cairnLines).toMatch(/Expose .* again/);
+    expect(cairnLines).not.toMatch(/Secret/);
+    expect(removeConsequences(STORE, handMade).join('\n')).toMatch(/Secret s3-public-tls stays/);
+  });
+});
+
+describe('what deleting the store means for its Exposures', () => {
+  it("says Cairn's Exposure goes with the store and Ingresses made by hand stay", () => {
+    const lines = storeDeleteConsequences(STORE, [OTHER_STORE_INGRESS, ...K4ALL_INGRESSES, SHARED_INGRESS, HAND_MADE_INGRESS, CAIRN_INGRESS]);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/Cairn's Exposure s3-test-store goes with the store/);
+    expect(lines[1]).toMatch(/made by hand stay/);
+    expect(lines[1]).toContain('rook-ceph/s3-public, rook-ceph/storage-tools');
+    expect(lines.join('\n')).not.toContain('s3-other');
+  });
+
+  it('goes by the owner reference: what the store owns goes with it, even when shared', () => {
+    const edited = { ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, rules: [...CAIRN_INGRESS.spec.rules, ...SHARED_INGRESS.spec.rules] } };
+    expect(storeDeleteConsequences(STORE, [edited])).toEqual([expect.stringMatching(/s3-test-store goes with the store/)]);
+  });
+
+  it('has nothing to say without Exposures, and says what it cannot know when Ingresses could not be read', () => {
+    expect(storeDeleteConsequences(STORE, K4ALL_INGRESSES)).toEqual([]);
+    expect(storeDeleteConsequences(STORE, null)).toEqual([expect.stringMatching(/could not read the Ingresses of rook-ceph/i)]);
   });
 });
 
