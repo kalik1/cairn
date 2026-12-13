@@ -42,23 +42,26 @@ export const ingressAttrs = (verb: string, namespace?: string): Attrs => ({ verb
 /* ------------------------------------------------------- cert-manager */
 
 const CERT_MANAGER = '/apis/cert-manager.io';
-const served = new Map<string, Promise<boolean>>();
+const served = new Map<string, boolean>();
 
-/** cert-manager runs the current cluster: discovery serves its API group (200). Anything else counts as absent. */
-function certManagerServed(): Promise<boolean> {
+/**
+ * Whether cert-manager runs the current cluster: discovery serves its API
+ * group (200) or not (404). Only those answers are kept for the session;
+ * any other (403, a timeout) is unknown (null), asked again next time.
+ */
+async function certManagerServed(): Promise<boolean | null> {
   const cluster = currentCluster();
-  let p = served.get(cluster);
-  if (!p) {
-    p = kreq(CERT_MANAGER).then(
-      () => true,
-      () => false
-    );
-    served.set(cluster, p);
-  }
-  return p;
+  const known = served.get(cluster);
+  if (known !== undefined) return known;
+  const on = await kreq(CERT_MANAGER).then(
+    () => true,
+    (e: any) => (e?.status === 404 ? false : null)
+  );
+  if (on !== null) served.set(cluster, on);
+  return on;
 }
 
-/** Whether the cert-manager.io group is served; null until discovery answers. */
+/** Whether the cert-manager.io group is served; null until discovery answers, or when it cannot tell. */
 function useCertManagerServed(): boolean | null {
   const [on, setOn] = React.useState<boolean | null>(null);
   const cluster = currentCluster();

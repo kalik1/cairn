@@ -148,6 +148,15 @@ function issuerOf(ing: Obj): IssuerRef | null {
 const tlsEntry = (ing: Obj, host?: string): { hosts?: string[]; secretName: string } | undefined =>
   ((ing.spec?.tls ?? []) as any[]).find(t => t?.secretName && (!host || (t.hosts ?? []).includes(host)));
 
+/**
+ * The certificate https:// gets on the host, as the controller and
+ * cert-manager act on the Ingress: an issuer only with a TLS entry naming
+ * the host (an issuer annotation alone issues nothing), for the previews.
+ */
+function servedTls(ing: Obj, host: string): Tls {
+  return tlsEntry(ing, host) ? readTls(ing, host) : CONTROLLER_TLS;
+}
+
 /** The TLS of an Ingress for its host: the issuer annotation first, then a TLS entry with a Secret, else the controller's. */
 function readTls(ing: Obj, host?: string): Tls {
   const issuer = issuerOf(ing);
@@ -558,7 +567,7 @@ function tlsOptions(ctx: ExposureContext, current: Tls): { options: TlsOption[];
   else {
     help.push(
       ready.length
-        ? 'With an issuer, cert-manager issues a certificate for the host. http:// keeps answering either way.'
+        ? 'With an issuer, cert-manager issues a certificate for the host. Cairn adds no redirect either way.'
         : `No Ready issuer for ${ctx.store.namespace}: https:// answers with the ingress controller's certificate.`
     );
     if (cis === 'denied') help.push('Your role does not allow listing ClusterIssuers.');
@@ -607,13 +616,18 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
   const nginx = classes.find(c => c.name === className)?.controller === NGINX_CONTROLLER;
   if (nginx && tls.mode !== 'controller' && listed.annotations[A_NGINX_SSL_REDIRECT] !== 'false')
     warnings.push(
-      `The controller of class ${className} (ingress-nginx) redirects http:// to https:// once the Ingress has a TLS section, and a redirect breaks uploads from clients on http://. Add the annotation ${A_NGINX_SSL_REDIRECT} with the value "false" to keep http:// answering.`
+      `The class ${className} names the controller ${NGINX_CONTROLLER}: ingress-nginx redirects http:// to https:// by default once an Ingress has a TLS section, and a redirect breaks uploads from clients on http://. Add the annotation ${A_NGINX_SSL_REDIRECT} with the value "false" to keep http:// answering.`
     );
   const cairns = issuerAnnotations(tls);
   for (const k of TLS_ANNOTATIONS) {
     const v = listed.annotations[k];
-    if (v !== undefined && v !== cairns[k])
-      warnings.push(`You listed ${k}: ${v}, which the TLS choice sets: your value wins on the Ingress. Choose the issuer under TLS instead, unless you mean it.`);
+    if (v === undefined || v === cairns[k]) continue;
+    const other = TLS_ANNOTATIONS.find(o => o !== k && o in cairns);
+    warnings.push(
+      other
+        ? `You listed ${k}: ${v}, and the TLS choice sets ${other}: the Ingress then names two issuers, so cert-manager issues nothing. Remove the row, or choose that issuer under TLS.`
+        : `You listed ${k}: ${v}, which the TLS choice sets: your value wins on the Ingress. Choose the issuer under TLS instead, unless you mean it.`
+    );
   }
   const notes = ctx.k4all.className && tls.mode === 'controller' ? [K4ALL_CERT_NOTE] : [];
   return { choice: { className, host, annotations: listed.annotations, tls }, classes, tls: options, tlsHelp, placeholder, problems, warnings, notes };
@@ -767,7 +781,7 @@ function issuedLine(ing: Obj, host: string, issuer: IssuerRef, before: Tls | nul
     return `cert-manager issues a new certificate for ${host} from ${issuerWords(issuer)} instead of ${issuerWords(before.issuer)}, into the Secret ${secret}.`;
   return `cert-manager issues a certificate for ${host} from ${issuerWords(issuer)} into the Secret ${secret}${
     before?.mode === 'secret' ? ', in place of the certificate it holds' : ''
-  }. Until it is ready, https:// answers with the ingress controller's own certificate. http:// keeps answering (no redirect, which would break uploads).`;
+  }. Until it is ready, https:// answers with the ingress controller's own certificate. Cairn adds no redirect and nothing that makes the route TLS-only.`;
 }
 
 /** What Change means, one line each, for the change preview. Read from the Ingress Change produces, so a listed annotation that wins is told as it is. */
@@ -778,8 +792,9 @@ export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoi
   const host = to || from;
   const ip = moved ? nipAddress(to) : null;
   const after = exposureUpdate(x, choice);
-  const tls = readTls(after, host);
-  const tlsChanged = !sameTls(tls, x.tls);
+  const was = servedTls(x.ingress, from);
+  const tls = servedTls(after, host);
+  const tlsChanged = !sameTls(tls, was);
   const secrets = moved && !tlsChanged ? tlsSecrets(x.ingress, from) : [];
   const left = tlsChanged && tls.mode === 'controller' ? tlsSecrets(x.ingress, from) : [];
   return [
@@ -791,16 +806,14 @@ export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoi
       (tls.mode === 'issuer'
         ? `The TLS section names ${to} instead of ${from}: cert-manager issues a new certificate for ${to} from ${issuerWords(tls.issuer)} into the Secret ${words(
             secrets
-          )}. Until it is ready, https://${to} answers with the certificate for ${from}, which clients that verify certificates refuse.`
+          )}. Until it is ready, https://${to} has no valid certificate for that name: clients that verify certificates fail for a short while.`
         : `The TLS section names ${to} instead of ${from}: the certificate in the Secret ${words(secrets)} must cover it.`),
-    tlsChanged && tls.mode === 'issuer' && issuedLine(after, host, tls.issuer, x.tls),
+    tlsChanged && tls.mode === 'issuer' && issuedLine(after, host, tls.issuer, was),
     tlsChanged &&
       tls.mode === 'controller' &&
       `https:// answers with the ingress controller's own certificate: the TLS section for ${host}${
-        x.tls.mode === 'issuer' ? ` and the annotation naming ${issuerWords(x.tls.issuer)}` : ''
-      } go.${
-        left.length ? ` The TLS Secret ${words(left)} stays: delete it yourself once nothing uses it.` : ''
-      }`,
+        was.mode === 'issuer' ? ` and the annotation naming ${issuerWords(was.issuer)} go, and cert-manager deletes the Certificate it made` : ' goes'
+      }.${left.length ? ` The TLS Secret ${words(left)} stays: delete it yourself once nothing uses it.` : ''}`,
     x.kind === 'handMade' &&
       `${x.ingress.metadata.name} was made by hand: Cairn changes only its class, host, TLS and listed annotations, and leaves every other field as it is.`,
   ].filter((l): l is string => !!l);
@@ -849,7 +862,7 @@ export function exposeConsequences(store: Obj, choice: ExposureChoice): string[]
   const ip = nipAddress(h);
   // Read from the Ingress Expose creates, so a listed annotation that wins over the TLS choice is told as it is.
   const ing = exposureIngress(store, choice);
-  const tls = readTls(ing, h);
+  const tls = servedTls(ing, h);
   return [
     `The ingress controller of class ${choice.className} answers on http://${h} and https://${h} and passes every request to the Service ${rgwServiceName(n)}, port http. Buckets are reached path-style: http://${h}/<bucket>.`,
     ip && `nip.io resolves ${h} to ${ip} for any client that can reach public DNS.`,

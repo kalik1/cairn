@@ -352,6 +352,13 @@ describe('the Ingress Expose creates with an issuer', () => {
     expect(v.warnings).toEqual([expect.stringMatching(/cert-manager\.io\/cluster-issuer.*letsencrypt-http.*wins/)]);
     expect(exposureView({ ...NEW_EXPOSURE, tls: lca }, withCertManager()).warnings).toEqual([]);
   });
+
+  it('warns that an Ingress naming two issuers gets no certificate at all', () => {
+    const annotations = [{ key: 'cert-manager.io/issuer', value: 'storage-selfsigned' }];
+    const v = exposureView({ ...NEW_EXPOSURE, tls: lca, annotations }, withCertManager());
+    expect(exposureIngress(STORE, v.choice).metadata.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'lab-ca', 'cert-manager.io/issuer': 'storage-selfsigned' });
+    expect(v.warnings).toEqual([expect.stringMatching(/two issuers.*cert-manager issues nothing/)]);
+  });
 });
 
 describe('extra annotations', () => {
@@ -819,7 +826,7 @@ describe('what Change and Remove mean, for the change preview', () => {
     const lines = changed(handMade, { host: 's3.example.net' });
     expect(lines).toMatch(/TLS section .*s3\.example\.net/);
     expect(lines).toMatch(/cert-manager issues a new certificate for s3\.example\.net from the ClusterIssuer lab-ca into the Secret s3-public-tls/);
-    expect(lines).toMatch(/until it is ready/i);
+    expect(lines).toMatch(/until it is ready, https:\/\/s3\.example\.net has no valid certificate/i);
     expect(lines).toMatch(/made by hand/i);
     expect(changed(cairn, { host: 's3.example.net' })).not.toMatch(/TLS section|cert-manager/);
     const ownSecret = storeExposures(STORE, [{ ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: {} } }])[0];
@@ -830,12 +837,13 @@ describe('what Change and Remove mean, for the change preview', () => {
   it('says what a TLS change does: cert-manager issues a certificate, or https:// goes back to the controller and the Secret stays', () => {
     const on = changed(cairn, { tls: { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } });
     expect(on).toMatch(/cert-manager issues a certificate for s3-test-store\.192\.0\.2\.10\.nip\.io from the ClusterIssuer lab-ca into the Secret s3-test-store-tls/);
-    expect(on).toMatch(/http:\/\/ keeps answering/);
+    expect(on).toMatch(/Cairn adds no redirect/);
     const swap = changed(handMade, { tls: { mode: 'issuer', issuer: { kind: 'Issuer', name: 'storage-selfsigned' } } });
     expect(swap).toMatch(/new certificate .*from the Issuer storage-selfsigned .*instead of the ClusterIssuer lab-ca/);
     const off = changed(handMade, { tls: { mode: 'controller' } });
     expect(off).toMatch(/controller's own certificate/);
     expect(off).toMatch(/Secret s3-public-tls stays/);
+    expect(off).toMatch(/cert-manager deletes the Certificate it made/);
     expect(changed(handMade, {})).not.toMatch(/cert-manager|https:\/\//);
   });
 
@@ -863,8 +871,14 @@ describe('what Expose with an issuer means, for the change preview', () => {
     const l = lines({ tls: lca });
     expect(l).toMatch(/cert-manager issues a certificate for s3-test-store\.192\.0\.2\.10\.nip\.io from the ClusterIssuer lab-ca into the Secret s3-test-store-tls/);
     expect(l).toMatch(/until it is ready, https:\/\/ answers with the ingress controller's own certificate/i);
-    expect(l).toMatch(/http:\/\/ keeps answering/);
+    expect(l).toMatch(/Cairn adds no redirect/);
     expect(l).not.toMatch(/No TLS section/);
+  });
+
+  it('says there is no TLS section when only a listed annotation names an issuer', () => {
+    const l = lines({ tls: { mode: 'controller' }, annotations: [{ key: 'cert-manager.io/cluster-issuer', value: 'lab-ca' }] });
+    expect(l).toMatch(/No TLS section/);
+    expect(l).not.toMatch(/cert-manager issues/);
   });
 
   it('names the issuer the final Ingress has, the one the user listed', () => {
