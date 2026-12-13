@@ -6,6 +6,10 @@
  * Ingresses of the Rook namespace are watched (useKube), so the store band
  * shows a new Exposure without a refresh. The create-store form chains the
  * store's preview and the Exposure's (createStoreWithExposure).
+ * Virtual-host style also changes the store's accepted host names
+ * (hosting.dnsNames): Expose, Change and Remove then run the model's two
+ * previews in a row (exposePlan, changePlan, removePlan), on the store as
+ * the API server has it now.
  * cert-manager's issuers and Certificates are polled, and only once
  * discovery says the cert-manager.io group is served: without cert-manager
  * nothing is read and only the controller's certificate is offered.
@@ -14,22 +18,24 @@
 import React from 'react';
 import {
   CertList,
-  changeConsequences,
-  exposeConsequences,
+  changePlan,
+  dnsNamesConsequences,
+  dnsNamesUpdate,
+  exposePlan,
   Exposure,
   ExposureChoice,
   ExposureContext,
-  exposureIngress,
-  exposureUpdate,
+  ExposurePlan,
+  ExposureStep,
   K4allIngress,
   k4allIngress,
-  removeConsequences,
+  removePlan,
 } from '../model/exposure';
-import { updatePatch } from '../model/patch';
 import { Obj } from '../model/types';
-import { previewChange } from '../ui/ChangeDialog';
+import { ChangeOptions, previewChange } from '../ui/ChangeDialog';
 import { confirm } from '../ui/dialogs';
-import { currentCluster, kreq } from './client';
+import { pathOf } from './apply';
+import { currentCluster, kget, kreq } from './client';
 import { useK4all } from './k4all';
 import { GetState, useKGet } from './k8sOps';
 import { useAllIngresses, useKube } from './kube';
@@ -138,56 +144,108 @@ export function useK4allIngress(): K4allIngress {
   return React.useMemo(() => k4allIngress({ k4all, ingresses: items ?? [] }), [k4all, items]);
 }
 
-/** Previews and creates the store's Exposure. Resolves true when applied. */
-export function exposeStore(store: Obj, choice: ExposureChoice): Promise<boolean> {
-  const after = exposureIngress(store, choice);
-  return previewChange({
-    title: `Expose ${store.metadata.name}`,
-    op: 'create',
-    after,
-    consequences: exposeConsequences(store, choice),
-    action: 'Expose',
-    target: `ingress ${after.metadata.namespace}/${after.metadata.name}`,
-    note: `The ingress controller of class ${choice.className} serves it.`,
-  });
-}
-
 /** The listed Ingress with its apiVersion and kind, which the API path needs (a list answer may omit them per item). */
 const asIngress = (ing: Obj): Obj => ({ ...ing, apiVersion: ing.apiVersion ?? 'networking.k8s.io/v1', kind: ing.kind ?? 'Ingress' });
 
+const asStore = (s: Obj): Obj => ({ ...s, apiVersion: s.apiVersion ?? 'ceph.rook.io/v1', kind: s.kind ?? 'CephObjectStore' });
+
 /**
- * Previews and patches an Exposure (Cairn's or made by hand). Resolves true
- * when applied, false when cancelled, 'unchanged' (no preview) when the
- * choice changes nothing.
+ * The store as the API server has it now, when virtual-host style may
+ * change its accepted host names: the store list is polled, so the store on
+ * the page can predate the last change. The page's copy when the read fails.
  */
-export async function changeExposure(store: Obj, x: Exposure, choice: ExposureChoice): Promise<boolean | 'unchanged'> {
+async function storeNow(store: Obj, needed: boolean): Promise<Obj> {
+  const s = asStore(store);
+  if (!needed) return s;
+  return kget<Obj>(pathOf(s)).then(asStore, () => s);
+}
+
+/** The preview of a step on the store: its accepted host names. */
+function storePreview(step: ExposureStep): ChangeOptions {
+  const st = step.before as Obj;
+  return {
+    title: `Change the accepted host names of ${st.metadata.name}`,
+    op: 'update',
+    before: st,
+    after: step.after,
+    consequences: step.consequences,
+    warning: step.warning,
+    action: 'Change host names',
+    target: `objectstore ${st.metadata.namespace}/${st.metadata.name}`,
+    note: 'Rook applies it and restarts the gateways with the new names.',
+  };
+}
+
+/**
+ * Runs the plan's previews in a row. False when the first is not applied
+ * (nothing changed: the form stays open); true once it is, and when the
+ * second is not, an information dialog says what was applied and what was
+ * not. 'unchanged' when the plan has no step.
+ */
+async function runPlan(plan: ExposurePlan, ingressPreview: (step: ExposureStep) => ChangeOptions): Promise<boolean | 'unchanged'> {
+  const [first, second] = plan.steps.map(s => (s.target === 'store' ? storePreview(s) : ingressPreview(s)));
+  if (!first) return 'unchanged';
+  if (!(await previewChange(first))) return false;
+  if (second && !(await previewChange(second)) && plan.stopped)
+    await confirm({ infoOnly: true, title: plan.stopped.title, consequences: plan.stopped.lines });
+  return true;
+}
+
+/**
+ * Previews and creates the store's Exposure; with virtual-host style, the
+ * store's accepted host names first. Resolves true once anything was
+ * applied. `ingresses`: the store's namespace, for the hosts RGW refuses.
+ */
+export async function exposeStore(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null = null): Promise<boolean> {
+  const s = await storeNow(store, !!choice.virtualHost);
+  const done = await runPlan(exposePlan(s, choice, ingresses), step => ({
+    title: `Expose ${s.metadata.name}`,
+    op: 'create',
+    after: step.after,
+    consequences: step.consequences,
+    action: 'Expose',
+    target: `ingress ${step.after?.metadata.namespace}/${step.after?.metadata.name}`,
+    note: `The ingress controller of class ${choice.className} serves it.`,
+  }));
+  return done === true;
+}
+
+/**
+ * Previews and patches an Exposure (Cairn's or made by hand), and the
+ * store's accepted host names when virtual-host style turns on or off or
+ * its host changes, in the model's order. Resolves true once anything was
+ * applied, false when the first preview is cancelled, 'unchanged' (no
+ * preview) when the choice changes nothing.
+ */
+export async function changeExposure(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null = null): Promise<boolean | 'unchanged'> {
+  const s = await storeNow(store, x.virtualHost || !!choice.virtualHost);
   const before = asIngress(x.ingress);
-  const after = exposureUpdate({ ...x, ingress: before }, choice);
-  if (!updatePatch(before, after).length) return 'unchanged';
-  return previewChange({
+  return runPlan(changePlan(s, { ...x, ingress: before }, choice, ingresses), step => ({
     title: `Change the Exposure ${before.metadata.name}`,
     op: 'update',
     before,
-    after,
-    consequences: changeConsequences(store, x, choice),
+    after: step.after,
+    consequences: step.consequences,
     action: 'Change',
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
     note: `The ingress controller of class ${choice.className || x.className || 'the default class'} serves it.`,
-  });
+  }));
 }
 
-/** Previews and deletes an Exposure's Ingress. Resolves true when applied. */
-export function removeExposure(store: Obj, x: Exposure): Promise<boolean> {
+/** Previews and deletes an Exposure's Ingress; with virtual-host style, then the store's accepted host names lose its host. Resolves true once anything was applied. */
+export async function removeExposure(store: Obj, x: Exposure, ingresses: Obj[] | null = null): Promise<boolean> {
+  const s = await storeNow(store, x.virtualHost);
   const before = asIngress(x.ingress);
-  return previewChange({
+  const done = await runPlan(removePlan(s, { ...x, ingress: before }, ingresses), step => ({
     title: `Remove the Exposure ${before.metadata.name}`,
     op: 'delete',
     before,
     danger: true,
-    consequences: removeConsequences(store, x),
+    consequences: step.consequences,
     action: 'Remove Exposure',
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
-  });
+  }));
+  return done === true;
 }
 
 /**
@@ -205,7 +263,10 @@ export async function createStoreWithExposure(
   o: { onStoreCreated?: () => void } = {}
 ): Promise<'done' | 'cancelled'> {
   const answer: { store: Obj | null } = { store: null };
-  if (!(await createStore(cr, { onDone: r => (answer.store = r as Obj) }))) return 'cancelled';
+  // Virtual-host style: the names go into the new store's spec, so its gateways start with them.
+  const named = choice?.virtualHost ? dnsNamesUpdate(cr, { add: choice.host }) : null;
+  const store = named ?? cr;
+  if (!(await createStore(store, { onDone: r => (answer.store = r as Obj), consequences: named ? dnsNamesConsequences(null, named, null) : [] }))) return 'cancelled';
   o.onStoreCreated?.();
   if (!choice) return 'done';
   const created = answer.store;
@@ -218,7 +279,11 @@ export async function createStoreWithExposure(
       created?.metadata?.uid
         ? "The Exposure's change preview was closed before it was applied."
         : "The API server's answer carried no uid for the Exposure's owner reference."
-    } Expose it from the store page when you are ready: its band offers Expose.`,
+    } Expose it from the store page when you are ready: its band offers Expose.${
+      named
+        ? ` Its hosting.dnsNames lists ${choice?.host} and the Service's in-cluster names already, so RGW refuses other hosts; Expose with virtual-host style then needs only the Ingress's preview.`
+        : ''
+    }`,
   });
   return 'done';
 }

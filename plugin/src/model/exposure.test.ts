@@ -1,10 +1,15 @@
 import {
+  bucketNameNote,
   certificateState,
   changeConsequences,
   changeForm,
+  changePlan,
+  dnsNamesConsequences,
+  dnsNamesUpdate,
   exposeBlocker,
   exposeConsequences,
   exposeOnCreateBlocker,
+  exposePlan,
   Exposure,
   ExposureContext,
   ExposureForm,
@@ -14,12 +19,14 @@ import {
   k4allIngress,
   NEW_EXPOSURE,
   removeConsequences,
+  removePlan,
   staleHost,
   storeDeleteConsequences,
   storeEndpoints,
   storeExposures,
 } from './exposure';
 import {
+  ADVERTISED_STORE,
   ARGO_INGRESS,
   CAIRN_INGRESS,
   CERT_FAILED,
@@ -38,6 +45,9 @@ import {
   SHARED_INGRESS,
   STORE,
   STORE_NS_ISSUER,
+  VHOST_INGRESS,
+  VHOST_NAMES,
+  VHOST_STORE,
 } from './exposure.fixtures';
 import { DEFAULT_STORE_FORM, objectStoreCR } from './object';
 import { updatePatch } from './patch';
@@ -405,6 +415,7 @@ describe('the Exposures of a store', () => {
         className: 'traefik',
         endpoints: ['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io'],
         tls: { mode: 'controller' },
+        virtualHost: false,
       },
     ]);
   });
@@ -477,7 +488,13 @@ describe('changing an Exposure', () => {
   });
 
   it('starts from the Exposure: its class, its host, its TLS and its annotations', () => {
-    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: null, host: 's3-test-store.192.0.2.10.nip.io', annotations: [], tls: { mode: 'controller' } });
+    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({
+      className: null,
+      host: 's3-test-store.192.0.2.10.nip.io',
+      annotations: [],
+      tls: { mode: 'controller' },
+      virtualHost: false,
+    });
     expect(exposureView(changeForm(exposureOf(CAIRN_INGRESS)), offK4all({ changing: CAIRN_INGRESS })).choice.className).toBe('traefik');
     expect(changeForm(exposureOf(CAIRN_INGRESS), 's3-test-store.192.0.2.20.nip.io').host).toBe('s3-test-store.192.0.2.20.nip.io');
   });
@@ -956,5 +973,342 @@ describe('exposing a store while creating it', () => {
     const lines = exposeConsequences(CREATED_STORE, exposureView(NEW_EXPOSURE, onK4all()).choice).join('\n');
     expect(lines).toContain('keep the Cluster endpoint: give the Exposed endpoint');
     expect(lines).not.toMatch(/undefined/);
+  });
+});
+
+describe("the store's accepted host names (hosting.dnsNames) for virtual-host style", () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  const names = (o: Obj | null) => o?.spec?.hosting?.dnsNames;
+
+  it("on: lists the host and the Service's in-cluster names", () => {
+    expect(names(dnsNamesUpdate(STORE, { add: HOST }))).toEqual(VHOST_NAMES);
+  });
+
+  it("on: keeps the user's entries and their order, and adds only what is missing", () => {
+    const own = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.org', 'rook-ceph-rgw-test-store'] } } };
+    expect(names(dnsNamesUpdate(own, { add: HOST }))).toEqual([
+      's3.example.org',
+      'rook-ceph-rgw-test-store',
+      HOST,
+      'rook-ceph-rgw-test-store.rook-ceph',
+      'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local',
+    ]);
+    expect(dnsNamesUpdate(VHOST_STORE, { add: HOST })).toBeNull();
+  });
+
+  it("off: removes the host, and Cairn's in-cluster names only when nothing else is left", () => {
+    expect(names(dnsNamesUpdate(VHOST_STORE, { remove: HOST }))).toEqual([...VHOST_NAMES.slice(1), 's3.example.org']);
+    const cairnOnly = dnsNamesUpdate({ ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: VHOST_NAMES } } }, { remove: HOST });
+    expect(cairnOnly?.spec.hosting).toBeUndefined();
+    expect(cairnOnly?.spec).toEqual(STORE.spec);
+    expect(dnsNamesUpdate(STORE, { remove: HOST })).toBeNull();
+  });
+
+  it('a host change replaces the old host in place', () => {
+    expect(names(dnsNamesUpdate(VHOST_STORE, { remove: HOST, add: 's3.example.net' }))).toEqual(['s3.example.net', ...VHOST_NAMES.slice(1), 's3.example.org']);
+  });
+
+  it('never touches the advertised endpoint (ADR-0001), on or off', () => {
+    const on = dnsNamesUpdate(ADVERTISED_STORE, { add: HOST }) as Obj;
+    expect(on.spec.hosting).toEqual({ advertiseEndpoint: ADVERTISED_STORE.spec.hosting.advertiseEndpoint, dnsNames: VHOST_NAMES });
+    expect(updatePatch(ADVERTISED_STORE, on)).toEqual([{ op: 'add', path: '/spec/hosting/dnsNames', value: VHOST_NAMES }]);
+    const off = dnsNamesUpdate(on, { remove: HOST }) as Obj;
+    expect(off.spec.hosting).toEqual(ADVERTISED_STORE.spec.hosting);
+    expect(updatePatch(on, off).map(o => o.path)).toEqual(['/spec/hosting/dnsNames', '/spec/hosting/dnsNames']);
+  });
+
+  it('is patched as the whole list, with a test of the list read', () => {
+    expect(updatePatch(VHOST_STORE, dnsNamesUpdate(VHOST_STORE, { remove: HOST }) as Obj)).toEqual([
+      { op: 'test', path: '/spec/hosting/dnsNames', value: VHOST_STORE.spec.hosting.dnsNames },
+      { op: 'replace', path: '/spec/hosting/dnsNames', value: [...VHOST_NAMES.slice(1), 's3.example.org'] },
+    ]);
+    expect(updatePatch(STORE, dnsNamesUpdate(STORE, { add: HOST }) as Obj)).toEqual([{ op: 'add', path: '/spec/hosting', value: { dnsNames: VHOST_NAMES } }]);
+  });
+});
+
+describe('the virtual-host style option', () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  const ruleTo = (host: string, port: Record<string, unknown> = { name: 'http' }) => ({
+    host,
+    http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'rook-ceph-rgw-test-store', port } } }] },
+  });
+
+  it('is off by default in Expose, and stays as the user set it', () => {
+    expect(exposureView(NEW_EXPOSURE, onK4all()).choice.virtualHost).toBe(false);
+    expect(exposureView({ ...NEW_EXPOSURE, virtualHost: true }, onK4all()).choice.virtualHost).toBe(true);
+  });
+
+  it('is read back from an Exposure as a rule for *.<host> to the store', () => {
+    const [x] = storeExposures(STORE, [VHOST_INGRESS]);
+    expect(x.virtualHost).toBe(true);
+    expect(x.host).toBe(HOST);
+    expect(x.endpoints).toEqual([`http://${HOST}`, `https://${HOST}`]);
+    expect(storeExposures(STORE, [CAIRN_INGRESS])[0].virtualHost).toBe(false);
+    const otherWildcard = { ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, rules: [...CAIRN_INGRESS.spec.rules, ruleTo('*.s3.example.org')] } };
+    expect(storeExposures(STORE, [otherWildcard])[0].virtualHost).toBe(false);
+  });
+
+  it('starts Change from the Exposure, and an untouched option keeps it', () => {
+    const [x] = storeExposures(STORE, [VHOST_INGRESS]);
+    expect(changeForm(x).virtualHost).toBe(true);
+    expect(exposureView({ ...changeForm(x), virtualHost: null }, onK4all({ changing: VHOST_INGRESS })).choice.virtualHost).toBe(true);
+    expect(exposureView({ ...changeForm(x), virtualHost: null }, onK4all({ changing: CAIRN_INGRESS })).choice.virtualHost).toBe(false);
+  });
+
+  it('adds to the Ingress Expose creates a second rule for *.<host> to the same backend', () => {
+    const ing = exposureIngress(STORE, exposureView({ ...NEW_EXPOSURE, virtualHost: true }, onK4all()).choice);
+    expect(ing.spec.rules).toEqual([ruleTo(HOST), ruleTo(`*.${HOST}`)]);
+    expect(ing.spec.tls).toBeUndefined();
+  });
+
+  it('lists *.<host> in the TLS entry too, with an issuer', () => {
+    const ing = exposureIngress(STORE, exposureView({ ...NEW_EXPOSURE, virtualHost: true, tls: lca }, withCertManager()).choice);
+    expect(ing.spec.tls).toEqual([{ hosts: [HOST, `*.${HOST}`], secretName: 's3-test-store-tls' }]);
+  });
+});
+
+describe('virtual-host style with TLS from an issuer', () => {
+  const issuer = (name: string) => ({ mode: 'issuer', issuer: { kind: 'ClusterIssuer', name } } as const);
+  const view = (name: string, virtualHost: boolean) => exposureView({ ...NEW_EXPOSURE, host: 's3.example.org', tls: issuer(name), virtualHost }, withCertManager());
+
+  it('refuses an ACME issuer without a DNS-01 solver, and says why: the wildcard certificate needs DNS-01', () => {
+    expect(view('letsencrypt-http', true).problems.tls).toMatch(/letsencrypt-http .*DNS-01.*\*\.s3\.example\.org/);
+  });
+
+  it('takes an ACME issuer with DNS-01, an issuer that is not ACME, and any issuer without virtual-host style', () => {
+    expect(view('letsencrypt-dns', true).problems).toEqual({});
+    expect(view('lab-ca', true).problems).toEqual({});
+    expect(view('letsencrypt-http', false).problems).toEqual({});
+  });
+});
+
+describe('turning virtual-host style on and off in Change: the Ingress', () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  const exposureOf = (ing: Obj): Exposure => storeExposures(STORE, [ing])[0];
+  const updated = (ing: Obj, f: Partial<ExposureForm>) => {
+    const x = exposureOf(ing);
+    return exposureUpdate(x, exposureView({ ...changeForm(x), ...f }, withCertManager({ changing: ing })).choice);
+  };
+  const ruleTo = (host: string, port: Record<string, unknown> = { name: 'http' }) => ({
+    host,
+    http: { paths: [{ backend: { service: { name: 'rook-ceph-rgw-test-store', port } }, path: '/', pathType: 'Prefix' }] },
+  });
+  /* Cairn's Exposure with virtual-host style and the ClusterIssuer lab-ca. */
+  const VHOST_TLS: Obj = {
+    ...VHOST_INGRESS,
+    metadata: { ...VHOST_INGRESS.metadata, annotations: { 'cert-manager.io/cluster-issuer': 'lab-ca' } },
+    spec: { ...VHOST_INGRESS.spec, tls: [{ hosts: [HOST, `*.${HOST}`], secretName: 's3-test-store-tls' }] },
+  };
+
+  it('on: adds the rule for *.<host> after the host, as one test and replace of the rules', () => {
+    const x = exposureOf(CAIRN_INGRESS);
+    expect(updatePatch(CAIRN_INGRESS, updated(CAIRN_INGRESS, { virtualHost: true }))).toEqual([
+      { op: 'test', path: '/spec/rules', value: [ruleTo(HOST)] },
+      { op: 'replace', path: '/spec/rules', value: [ruleTo(HOST), ruleTo(`*.${HOST}`)] },
+    ]);
+    expect(x.virtualHost).toBe(false);
+  });
+
+  it('on: copies the backend of the host rule on an Ingress made by hand, and adds *.<host> to its TLS entry from the issuer', () => {
+    const after = updated(HAND_MADE_INGRESS, { virtualHost: true });
+    expect(after.spec.rules).toEqual([ruleTo('s3.example.org', { number: 80 }), ruleTo('*.s3.example.org', { number: 80 })]);
+    expect(after.spec.tls).toEqual([{ hosts: ['s3.example.org', '*.s3.example.org'], secretName: 's3-public-tls' }]);
+    expect(after.metadata.annotations).toEqual(HAND_MADE_INGRESS.metadata.annotations);
+  });
+
+  it("on with an issuer chosen at the same time: one TLS entry with the host and *.<host>", () => {
+    expect(updated(CAIRN_INGRESS, { virtualHost: true, tls: lca }).spec.tls).toEqual([{ hosts: [HOST, `*.${HOST}`], secretName: 's3-test-store-tls' }]);
+  });
+
+  it('on: leaves a TLS entry whose Secret comes from elsewhere as it is', () => {
+    const ownSecret = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: {} } };
+    expect(updated(ownSecret, { virtualHost: true }).spec.tls).toEqual(HAND_MADE_INGRESS.spec.tls);
+  });
+
+  it('off: removes the rule for *.<host>, and *.<host> from the TLS entry', () => {
+    expect(updated(VHOST_INGRESS, { virtualHost: false }).spec).toEqual(CAIRN_INGRESS.spec);
+    const after = updated(VHOST_TLS, { virtualHost: false });
+    expect(after.spec.rules).toEqual([ruleTo(HOST)]);
+    expect(after.spec.tls).toEqual([{ hosts: [HOST], secretName: 's3-test-store-tls' }]);
+  });
+
+  it('with a host change: the new host and its wildcard, on or off at the same time', () => {
+    expect(updated(CAIRN_INGRESS, { virtualHost: true, host: 's3.example.net' }).spec.rules).toEqual([ruleTo('s3.example.net'), ruleTo('*.s3.example.net')]);
+    expect(updated(VHOST_TLS, { host: 's3.example.net' }).spec.tls).toEqual([{ hosts: ['s3.example.net', '*.s3.example.net'], secretName: 's3-test-store-tls' }]);
+    expect(updated(VHOST_TLS, { virtualHost: false, host: 's3.example.net' }).spec).toMatchObject({
+      rules: [ruleTo('s3.example.net')],
+      tls: [{ hosts: ['s3.example.net'], secretName: 's3-test-store-tls' }],
+    });
+  });
+
+  it('changes nothing when the option was not touched', () => {
+    for (const ing of [VHOST_INGRESS, VHOST_TLS, CAIRN_INGRESS]) expect(updatePatch(ing, updated(ing, {}))).toEqual([]);
+  });
+
+  it("going back to the controller's certificate takes the host and *.<host> out of the TLS section", () => {
+    expect(updated(VHOST_TLS, { tls: { mode: 'controller' } }).spec.tls).toBeUndefined();
+  });
+});
+
+describe('virtual-host style from the store page: the change previews in a row', () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  const exposureOf = (ing: Obj): Exposure => storeExposures(STORE, [ing])[0];
+  const choiceOf = (x: Exposure, f: Partial<ExposureForm>) => exposureView({ ...changeForm(x), ...f }, onK4all({ changing: x.ingress })).choice;
+  const order = (p: { steps: { target: string; op: string }[] }) => p.steps.map(s => `${s.target} ${s.op}`);
+  const names = (o?: Obj) => o?.spec?.hosting?.dnsNames;
+  const text = (lines: string[]) => lines.join('\n');
+  const cairn = exposureOf(CAIRN_INGRESS);
+  const vhost = exposureOf(VHOST_INGRESS);
+
+  it('option on: the store gets the names first, then the Ingress the rule for *.<host>', () => {
+    const p = changePlan(STORE, cairn, choiceOf(cairn, { virtualHost: true }), [CAIRN_INGRESS]);
+    expect(order(p)).toEqual(['store update', 'ingress update']);
+    expect(names(p.steps[0].after)).toEqual(VHOST_NAMES);
+    expect(p.steps[0].before).toBe(STORE);
+    expect(p.steps[1].after?.spec.rules.map((r: any) => r.host)).toEqual([HOST, `*.${HOST}`]);
+  });
+
+  it('option off: the Ingress drops the rule first, then the store loses the host', () => {
+    const p = changePlan(VHOST_STORE, vhost, choiceOf(vhost, { virtualHost: false }), [VHOST_INGRESS]);
+    expect(order(p)).toEqual(['ingress update', 'store update']);
+    expect(p.steps[0].after?.spec.rules.map((r: any) => r.host)).toEqual([HOST]);
+    expect(names(p.steps[1].after)).toEqual([...VHOST_NAMES.slice(1), 's3.example.org']);
+  });
+
+  it('host change with the option on: the Ingress gets the new host and wildcard first, then the store swaps the hosts', () => {
+    const p = changePlan(VHOST_STORE, vhost, choiceOf(vhost, { host: 's3.example.net' }), [VHOST_INGRESS]);
+    expect(order(p)).toEqual(['ingress update', 'store update']);
+    expect(p.steps[0].after?.spec.rules.map((r: any) => r.host)).toEqual(['s3.example.net', '*.s3.example.net']);
+    expect(names(p.steps[1].after)).toEqual(['s3.example.net', ...VHOST_NAMES.slice(1), 's3.example.org']);
+    expect(p.steps[1].warning).toMatch(/RGW refuses s3\.example\.net/);
+  });
+
+  it('Remove with the option on: the Ingress is deleted first, then the store loses the host', () => {
+    const p = removePlan(VHOST_STORE, vhost, [VHOST_INGRESS]);
+    expect(order(p)).toEqual(['ingress delete', 'store update']);
+    expect(p.steps[0].before).toBe(VHOST_INGRESS);
+    expect(names(p.steps[1].after)).toEqual([...VHOST_NAMES.slice(1), 's3.example.org']);
+  });
+
+  it('Expose with the option on: the store gets the names first, then the Ingress is created', () => {
+    const p = exposePlan(STORE, exposureView({ ...NEW_EXPOSURE, virtualHost: true }, onK4all()).choice, []);
+    expect(order(p)).toEqual(['store update', 'ingress create']);
+    expect(names(p.steps[0].after)).toEqual(VHOST_NAMES);
+  });
+
+  it('is one preview, the Ingress, when the store has nothing to change', () => {
+    expect(order(exposePlan(STORE, exposureView(NEW_EXPOSURE, onK4all()).choice, []))).toEqual(['ingress create']);
+    expect(order(changePlan(VHOST_STORE, vhost, choiceOf(vhost, { className: 'nginx' }), []))).toEqual(['ingress update']);
+    expect(order(removePlan(STORE, cairn, []))).toEqual(['ingress delete']);
+    // The names are listed already (Cairn listed them before, or the create-store form put them in the new store).
+    expect(order(changePlan(VHOST_STORE, cairn, choiceOf(cairn, { virtualHost: true }), []))).toEqual(['ingress update']);
+    const created = dnsNamesUpdate(CREATED_STORE, { add: HOST }) as Obj;
+    expect(order(exposePlan(created, exposureView({ ...NEW_EXPOSURE, virtualHost: true }, onK4all()).choice, []))).toEqual(['ingress create']);
+  });
+
+  it('has no preview at all when nothing changes', () => {
+    expect(changePlan(VHOST_STORE, vhost, choiceOf(vhost, {}), []).steps).toEqual([]);
+  });
+
+  it("says in the store's preview that the gateways restart and that RGW refuses hosts not listed afterwards", () => {
+    const on = text(changePlan(STORE, cairn, choiceOf(cairn, { virtualHost: true }), []).steps[0].consequences);
+    expect(on).toMatch(/restarts the gateways of test-store/);
+    expect(on).toMatch(/RGW accepts only these hosts and refuses requests for any other: s3-test-store\.192\.0\.2\.10\.nip\.io, /);
+    expect(on).toMatch(/in-cluster names .*rook-ceph-rgw-test-store\.rook-ceph\.svc\.cluster\.local/);
+    const off = text(changePlan(VHOST_STORE, vhost, choiceOf(vhost, { virtualHost: false }), []).steps[1].consequences);
+    expect(off).toMatch(/restarts the gateways/);
+    expect(off).toMatch(/RGW accepts only/);
+    const onlyCairn = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: VHOST_NAMES } } };
+    expect(text(removePlan(onlyCairn, vhost, []).steps[1].consequences)).toMatch(/accepts requests for any host again/);
+  });
+
+  it("names the hosts of the store's other Exposures that RGW refuses afterwards", () => {
+    const on = text(changePlan(STORE, cairn, choiceOf(cairn, { virtualHost: true }), [CAIRN_INGRESS, HAND_MADE_INGRESS, ...K4ALL_INGRESSES]).steps[0].consequences);
+    expect(on).toMatch(/refuses .*s3\.example\.org \(Ingress s3-public\)/);
+    expect(on).not.toMatch(/\(Ingress s3-test-store\)/);
+  });
+
+  it("says in the Ingress's preview of a host change or Remove that the store's preview follows, and the gateways restart", () => {
+    for (const p of [changePlan(VHOST_STORE, vhost, choiceOf(vhost, { host: 's3.example.net' }), []), removePlan(VHOST_STORE, vhost, [])]) {
+      const lines = text(p.steps[0].consequences);
+      expect(lines).toMatch(/restarts the gateways/);
+      expect(lines).toMatch(/RGW refuses hosts not listed/);
+    }
+  });
+
+  it('says what the wildcard rule does', () => {
+    expect(text(changePlan(STORE, cairn, choiceOf(cairn, { virtualHost: true }), []).steps[1].consequences)).toMatch(/http:\/\/<bucket>\.s3-test-store\.192\.0\.2\.10\.nip\.io/);
+    expect(text(changePlan(VHOST_STORE, vhost, choiceOf(vhost, { virtualHost: false }), []).steps[0].consequences)).toMatch(/path-style only/);
+    expect(text(exposePlan(STORE, exposureView({ ...NEW_EXPOSURE, virtualHost: true }, onK4all()).choice, []).steps[1].consequences)).toMatch(/<bucket>\.s3-test-store/);
+  });
+
+  it("says cert-manager issues a new certificate when *.<host> joins or leaves an issuer's TLS entry", () => {
+    const [handMade] = storeExposures(STORE, [HAND_MADE_INGRESS]);
+    const lines = text(changePlan(STORE, handMade, exposureView({ ...changeForm(handMade), virtualHost: true }, withCertManager({ changing: HAND_MADE_INGRESS })).choice, []).steps[1].consequences);
+    expect(lines).toMatch(/cert-manager issues a new certificate .*\*\.s3\.example\.org/);
+  });
+
+  describe('when the second preview is not applied, Cairn says what was and what was not', () => {
+    it('option on: the store lists the names, the Ingress was not changed, the store keeps answering on its host', () => {
+      const s = changePlan(STORE, cairn, choiceOf(cairn, { virtualHost: true }), []).stopped;
+      expect(s?.title).toMatch(/s3-test-store was not changed/);
+      expect(text(s?.lines ?? [])).toMatch(/Applied: .*test-store.*s3-test-store\.192\.0\.2\.10\.nip\.io/);
+      expect(text(s?.lines ?? [])).toMatch(/Not applied: .*Ingress s3-test-store/);
+      expect(text(s?.lines ?? [])).toMatch(/keeps answering on s3-test-store\.192\.0\.2\.10\.nip\.io/);
+    });
+
+    it('option off: the Ingress lost the rule, the store still lists the names', () => {
+      const s = changePlan(VHOST_STORE, vhost, choiceOf(vhost, { virtualHost: false }), []).stopped;
+      expect(s?.title).toMatch(/hosting\.dnsNames of test-store was not changed/);
+      expect(text(s?.lines ?? [])).toMatch(/keeps answering on s3-test-store\.192\.0\.2\.10\.nip\.io/);
+      expect(text(s?.lines ?? [])).toMatch(/still lists/);
+    });
+
+    it('host change: RGW refuses the new host until hosting.dnsNames lists it', () => {
+      const s = changePlan(VHOST_STORE, vhost, choiceOf(vhost, { host: 's3.example.net' }), []).stopped;
+      expect(s?.title).toMatch(/RGW refuses s3\.example\.net/);
+      expect(text(s?.lines ?? [])).toMatch(/Add s3\.example\.net/);
+    });
+
+    it('Remove: the Exposure is gone, the store still lists the names', () => {
+      const s = removePlan(VHOST_STORE, vhost, []).stopped;
+      expect(text(s?.lines ?? [])).toMatch(/Applied: .*Ingress s3-test-store/);
+      expect(text(s?.lines ?? [])).toMatch(/still lists/);
+    });
+
+    it('is nothing to say with one preview', () => {
+      expect(removePlan(STORE, cairn, []).stopped).toBeNull();
+    });
+  });
+});
+
+describe("a new store's accepted host names, from the create-store form", () => {
+  it('go into its spec, and its preview says RGW accepts only them, with no restart', () => {
+    const cr = dnsNamesUpdate(objectStoreCR({ ...DEFAULT_STORE_FORM, name: 'test-store' }), { add: 's3-test-store.192.0.2.10.nip.io' }) as Obj;
+    expect(cr.spec.hosting).toEqual({ dnsNames: VHOST_NAMES });
+    const lines = dnsNamesConsequences(null, cr, null).join('\n');
+    expect(lines).toMatch(/RGW accepts only/);
+    expect(lines).not.toMatch(/restart/);
+  });
+});
+
+describe('bucket names with dots in virtual-host style with TLS', () => {
+  const VHOST_TLS: Obj = {
+    ...VHOST_INGRESS,
+    metadata: { ...VHOST_INGRESS.metadata, annotations: { 'cert-manager.io/cluster-issuer': 'lab-ca' } },
+    spec: { ...VHOST_INGRESS.spec, tls: [{ hosts: ['s3-test-store.192.0.2.10.nip.io', '*.s3-test-store.192.0.2.10.nip.io'], secretName: 's3-test-store-tls' }] },
+  };
+
+  it('are noted for the claims of a store that serves buckets virtual-host style with TLS', () => {
+    expect(bucketNameNote(STORE, [VHOST_TLS])).toMatch(/dots/);
+    expect(bucketNameNote(STORE, [VHOST_TLS])).toContain('test-store');
+  });
+
+  it('are not noted without virtual-host style, without TLS, or without a store', () => {
+    expect(bucketNameNote(STORE, [VHOST_INGRESS])).toBeNull();
+    expect(bucketNameNote(STORE, [HAND_MADE_INGRESS])).toBeNull();
+    expect(bucketNameNote(null, [VHOST_TLS])).toBeNull();
   });
 });

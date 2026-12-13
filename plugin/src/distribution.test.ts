@@ -70,3 +70,10 @@ describe("Exposure TLS (cert-manager's issuers and Certificates)", () => {
         expect(verbs(role, 'cert-manager.io', resource).filter(v => !['get', 'list', 'watch'].includes(v))).toEqual([]);
   });
 });
+
+describe('Virtual-host style on an Exposure', () => {
+  it("patches the store's hosting.dnsNames: an editor right, not a viewer's", () => {
+    expect(verbs('cairn-editor-rules', 'ceph.rook.io', 'cephobjectstores')).toContain('patch');
+    expect(verbs('cairn-viewer', 'ceph.rook.io', 'cephobjectstores')).not.toContain('patch');
+  });
+});

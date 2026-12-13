@@ -9,12 +9,23 @@ import React from 'react';
 import { changeExposure, createStoreWithExposure, exposeStore, ingressAttrs, useExposureContext } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { createBucketClass, createClaim, createUser } from '../../api/objectOps';
-import { useCan } from '../../api/permissions';
-import { changeForm, exposeOnCreateBlocker, Exposure, exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
+import { rookAttrs, useCan } from '../../api/permissions';
+import {
+  bucketNameNote,
+  changeForm,
+  changePlan,
+  exposeOnCreateBlocker,
+  exposePlan,
+  Exposure,
+  exposureName,
+  exposureView,
+  NEW_EXPOSURE,
+} from '../../model/exposure';
 import {
   bucketClaimObj,
   bucketClassObj,
   bucketNameProblem,
+  classStore,
   DEFAULT_STORE_FORM,
   isBucketClass,
   nameProblem,
@@ -153,22 +164,37 @@ export const openChangeExposure = (store: Obj, x: Exposure, host?: string) =>
 /** Expose a store, or, with `exposure`, change that Exposure. */
 function ExposeDialog({ close, store, exposure, host }: { close: () => void; store: Obj; exposure?: Exposure; host?: string }) {
   const n = store.metadata.name;
-  const base = useExposureContext({ name: n, namespace: store.metadata.namespace ?? '' });
+  const ns = store.metadata.namespace ?? '';
+  const kube = useKube();
+  const base = useExposureContext({ name: n, namespace: ns });
   const ctx = React.useMemo(() => (exposure ? { ...base, changing: exposure.ingress } : base), [base, exposure]);
   const [form, setForm] = React.useState(() => (exposure ? changeForm(exposure, host) : NEW_EXPOSURE));
   const [tried, setTried] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const view = exposureView(form, ctx);
+  // Virtual-host style changes the store's accepted host names: that takes patch on the store.
+  const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
+  const storeDenied = canPatchStore
+    ? null
+    : `Your role does not allow changing object stores in ${ns}: virtual-host style changes the store's accepted host names, which takes cairn-editor`;
+  // For the hosts RGW refuses afterwards, named in the store's preview.
+  const ingresses = kube.ingresses.loaded && !kube.ingresses.forbidden && !kube.ingresses.error ? kube.ingresses.items : null;
   const submit = async () => {
     setTried(true);
     setError(null);
     if (Object.keys(view.problems).length) return;
-    if (!exposure) {
-      if (await exposeStore(store, view.choice)) close();
+    // A host change with virtual-host style on changes the store too.
+    const plan = exposure ? changePlan(store, exposure, view.choice, null) : exposePlan(store, view.choice, null);
+    if (storeDenied && plan.steps.some(st => st.target === 'store')) {
+      setError(storeDenied);
       return;
     }
-    const done = await changeExposure(store, exposure, view.choice);
-    if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate or the annotations first.');
+    if (!exposure) {
+      if (await exposeStore(store, view.choice, ingresses)) close();
+      return;
+    }
+    const done = await changeExposure(store, exposure, view.choice, ingresses);
+    if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate, virtual-host style or the annotations first.');
     else if (done) close();
   };
   const ing = exposure?.ingress.metadata.name;
@@ -184,7 +210,7 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
       onSubmit={submit}
       error={error}
     >
-      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} />
+      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} virtualHostReason={storeDenied} />
     </FormDialog>
   );
 }
@@ -328,6 +354,12 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
   if (f.maxObjects && !/^\d+$/.test(f.maxObjects)) p.maxObjects = 'A whole number.';
   if (f.maxSize && !/^\d+(\.\d+)?[KMGTP]i?$/.test(f.maxSize)) p.maxSize = 'Like 2G or 500M.';
   const shown = tried ? p : f.name ? { name: p.name } : {};
+  // The store of the chosen bucket StorageClass serves buckets virtual-host style with TLS: names with dots fail there.
+  const chosen = classStore(kube.storageClasses.items.find(s => s.metadata.name === f.storageClass) ?? { metadata: { name: '' } });
+  const dots = bucketNameNote(
+    kube.objectStores.items.find(s => chosen && s.metadata.name === chosen.name && s.metadata.namespace === (chosen.namespace || kube.ns)),
+    kube.ingresses.items
+  );
   const submit = async () => {
     setTried(true);
     if (Object.keys(p).length) return;
@@ -347,7 +379,7 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
       </Row>
       <Row>
         <Choice label="StorageClass" value={f.storageClass} onChange={storageClass => set({ storageClass })} options={classes.map(c => ({ value: c, label: c }))} problem={shown.storageClass} />
-        <Field label="Bucket name" name="obc-bucket" value={f.bucketName} onChange={bucketName => set({ bucketName })} problem={shown.bucketName} help="Empty: the name plus a random suffix" mono />
+        <Field label="Bucket name" name="obc-bucket" value={f.bucketName} onChange={bucketName => set({ bucketName })} problem={shown.bucketName} help={dots ? `Empty: the name plus a random suffix. ${dots}` : 'Empty: the name plus a random suffix'} mono />
       </Row>
       <Row>
         <Field label="Maximum objects" name="obc-maxobjects" value={f.maxObjects} onChange={maxObjects => set({ maxObjects })} problem={shown.maxObjects} help="Empty: no limit" inputMode="numeric" />

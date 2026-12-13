@@ -11,12 +11,17 @@
  * the Ingress to create, the Ingress after a change (patched field by
  * field), a stale nip.io host, the state of an issuer's certificate, and
  * what creating, changing, removing an Exposure or deleting the store
- * means. Cairn never adds a redirect, nor anything that makes the router
+ * means. Virtual-host style buckets add a rule for `*.<host>` and list the
+ * host, with the Service's in-cluster names, in the store's accepted host
+ * names (hosting.dnsNames); a change that touches both the store and the
+ * Ingress is two change previews in a row, in the order the plans say.
+ * Cairn never adds a redirect, nor anything that makes the router
  * TLS-only. The store's advertised endpoint is never touched (ADR-0001).
  */
 
 import { HIDDEN_ANNOTATIONS } from './diff';
 import { rgwServiceName, storeInfo } from './object';
+import { updatePatch } from './patch';
 import { Obj } from './types';
 
 /* --------------------------------------------- k4all's ingress address */
@@ -98,6 +103,8 @@ export interface Exposure {
   endpoints: string[];
   /** Where https:// gets its certificate, read back from the Ingress. */
   tls: Tls;
+  /** Virtual-host style buckets: a rule for `*.<host>` to the store, so `<bucket>.<host>` reaches it too. */
+  virtualHost: boolean;
 }
 
 /* ------------------------------------------------------------ TLS */
@@ -133,8 +140,18 @@ const issuerAnnotations = (tls: Tls | undefined): Record<string, string> =>
 /** The Secret cert-manager issues an Exposure's certificate into: `s3-<store>-tls` for Cairn's. */
 const tlsSecretName = (ingressName: string) => `${ingressName}-tls`;
 
+/** The wildcard host that serves buckets as `<bucket>.<host>` (virtual-host style). */
+const wildcard = (host: string) => `*.${host}`;
+
 /** The hosts the TLS section names for the choice: the one place that says which. */
-const tlsHosts = (choice: ExposureChoice): string[] => [choice.host];
+const tlsHosts = (choice: ExposureChoice): string[] => (choice.virtualHost ? [choice.host, wildcard(choice.host)] : [choice.host]);
+
+/** An Ingress made for virtual-host style: its first host has a rule for `*.<host>` too. */
+function readVirtualHost(ing: Obj): boolean {
+  const hosts = ((ing.spec?.rules ?? []) as any[]).map(r => String(r?.host ?? ''));
+  const host = hosts.find(h => h && !h.includes('*'));
+  return !!host && hosts.includes(wildcard(host));
+}
 
 /** The issuer cert-manager's annotation names on the Ingress, or null. */
 function issuerOf(ing: Obj): IssuerRef | null {
@@ -220,6 +237,7 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
       className: String(ingress.spec?.ingressClassName ?? ''),
       endpoints: [...endpoints],
       tls: readTls(ingress, host),
+      virtualHost: !!host && mine.some(r => r.host === wildcard(host)),
     });
   }
   return out.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.ingress.metadata.name.localeCompare(b.ingress.metadata.name));
@@ -384,9 +402,11 @@ export interface ExposureForm {
   annotations?: AnnotationRow[];
   /** Where https:// gets its certificate; untouched: the controller's (Expose), the Exposure's own (Change). */
   tls?: Tls | null;
+  /** Virtual-host style buckets; untouched: off (Expose), the Exposure's own (Change). */
+  virtualHost?: boolean | null;
 }
 
-export const NEW_EXPOSURE: ExposureForm = { className: null, host: null, annotations: [], tls: null };
+export const NEW_EXPOSURE: ExposureForm = { className: null, host: null, annotations: [], tls: null, virtualHost: null };
 
 /**
  * A cert-manager list as Cairn read it: the items; 'missing' when the
@@ -420,6 +440,8 @@ export interface ExposureChoice {
   annotations?: Record<string, string>;
   /** Where https:// gets its certificate; absent: the controller's (create), unchanged (Change). */
   tls?: Tls;
+  /** Virtual-host style buckets (`*.<host>`); absent: off (create), unchanged (Change). */
+  virtualHost?: boolean;
 }
 
 export interface ClassOption {
@@ -442,7 +464,7 @@ export interface TlsOption {
 }
 
 export interface ExposureView {
-  choice: ExposureChoice & { tls: Tls };
+  choice: ExposureChoice & { tls: Tls; virtualHost: boolean };
   /** The classes to choose from, the default first. */
   classes: ClassOption[];
   /** The TLS choices: the controller's certificate first, then the Ready issuers the store can use. */
@@ -452,7 +474,7 @@ export interface ExposureView {
   /** An example for an empty host. */
   placeholder: string;
   /** What blocks the form, by field; annotations by row index. */
-  problems: { className?: string; host?: string; annotations?: Record<number, string> };
+  problems: { className?: string; host?: string; tls?: string; annotations?: Record<number, string> };
   /** What the user should know before going on; never blocks. */
   warnings: string[];
   /** Facts about the choice (the certificate clients will see). */
@@ -630,7 +652,13 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
     );
   }
   const notes = ctx.k4all.className && tls.mode === 'controller' ? [K4ALL_CERT_NOTE] : [];
-  return { choice: { className, host, annotations: listed.annotations, tls }, classes, tls: options, tlsHelp, placeholder, problems, warnings, notes };
+  const virtualHost = f.virtualHost ?? (ctx.changing ? readVirtualHost(ctx.changing) : false);
+  // Only a DNS-01 challenge proves a wildcard name to an ACME server.
+  if (virtualHost && tls.mode === 'issuer' && picked?.acme && !picked.dns01)
+    problems.tls = `${tls.issuer.name} is an ACME issuer without a DNS-01 solver: virtual-host style needs a certificate for ${wildcard(
+      host || 'the host'
+    )} too, and an ACME server issues a wildcard name only over DNS-01. Choose another issuer, or turn virtual-host style off.`;
+  return { choice: { className, host, annotations: listed.annotations, tls, virtualHost }, classes, tls: options, tlsHelp, placeholder, problems, warnings, notes };
 }
 
 /* ------------------------------------------------------- the Ingress */
@@ -660,12 +688,10 @@ export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
     spec: {
       ingressClassName: choice.className,
       ...(choice.tls?.mode === 'issuer' ? { tls: [{ hosts: tlsHosts(choice), secretName: tlsSecretName(exposureName(name)) }] } : {}),
-      rules: [
-        {
-          host: choice.host,
-          http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: rgwServiceName(name), port: { name: 'http' } } } }] },
-        },
-      ],
+      rules: [choice.host, ...(choice.virtualHost ? [wildcard(choice.host)] : [])].map(host => ({
+        host,
+        http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: rgwServiceName(name), port: { name: 'http' } } } }] },
+      })),
     },
   };
 }
@@ -694,6 +720,7 @@ export function changeForm(x: Exposure, host?: string): ExposureForm {
     host: host ?? x.host,
     annotations: Object.entries(listedAnnotations(x.ingress)).map(([key, value]) => ({ key, value })),
     tls: x.tls,
+    virtualHost: x.virtualHost,
   };
 }
 
@@ -724,13 +751,55 @@ function setTls(after: Obj, tls: Tls, host: string, choice: ExposureChoice): voi
 }
 
 /**
+ * Virtual-host style on the Ingress `after`: on, a rule for `*.<host>`
+ * right after the host's rule, with a copy of its backends (an Ingress made
+ * by hand may route by port number); off, that rule goes.
+ */
+function setWildcardRule(after: Obj, host: string, on: boolean): void {
+  const spec = (after.spec ??= {});
+  const rules: any[] = spec.rules ?? [];
+  if (!on) {
+    spec.rules = rules.filter(r => r?.host !== wildcard(host));
+    return;
+  }
+  const at = rules.findIndex(r => r?.host === host);
+  if (at < 0 || rules.some(r => r?.host === wildcard(host))) return;
+  spec.rules = [...rules.slice(0, at + 1), { ...JSON.parse(JSON.stringify(rules[at])), host: wildcard(host) }, ...rules.slice(at + 1)];
+}
+
+/**
+ * `*.<host>` in the TLS section of `after`: on with an issuer, added to the
+ * entry that names the host, so cert-manager's certificate covers bucket
+ * hosts too (a Secret made elsewhere is left as it is); off, taken out of
+ * every entry.
+ */
+function setWildcardTls(after: Obj, host: string, on: boolean, issuer: boolean): void {
+  const spec = after.spec ?? {};
+  if (!spec.tls) return;
+  if (on) {
+    const entry = issuer ? tlsEntry(after, host) : undefined;
+    if (entry && !(entry.hosts ?? []).includes(wildcard(host))) entry.hosts = [...(entry.hosts ?? []), wildcard(host)];
+    return;
+  }
+  spec.tls = (spec.tls as any[]).flatMap(t => {
+    const hosts: string[] = t?.hosts ?? [];
+    if (!hosts.includes(wildcard(host))) return [t];
+    const left = hosts.filter(h => h !== wildcard(host));
+    return left.length ? [{ ...t, hosts: left }] : [];
+  });
+  if (!spec.tls.length) delete spec.tls;
+}
+
+/**
  * The Ingress after Change: a copy of the live one with only what the user
  * edited changed. The class; the host, in each rule that serves it, in its
  * wildcard rule and in the TLS section, so paths, ports and certificates
- * follow; the TLS choice (the issuer annotation and the TLS section); the
- * annotations the form listed (a removed row is removed), over Cairn's.
- * Every other field and annotation is left as it is, so the JSON Patch
- * (with a `test` for each edited field) touches nothing added by hand.
+ * follow; the TLS choice (the issuer annotation and the TLS section);
+ * virtual-host style (the rule for `*.<host>`, and `*.<host>` in an
+ * issuer's TLS entry); the annotations the form listed (a removed row is
+ * removed), over Cairn's. Every other field and annotation is left as it
+ * is, so the JSON Patch (with a `test` for each edited field) touches
+ * nothing added by hand.
  */
 export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
   const after: Obj = JSON.parse(JSON.stringify(x.ingress));
@@ -748,7 +817,13 @@ export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
       for (const t of spec.tls ?? [])
         if (Array.isArray(t?.hosts)) t.hosts = t.hosts.map((h: string) => (h === from ? to : h === `*.${from}` ? `*.${to}` : h));
   }
-  if (choice.tls && !sameTls(choice.tls, x.tls)) setTls(after, choice.tls, to || from, choice);
+  const host = to || from;
+  const virtualHost = choice.virtualHost ?? x.virtualHost;
+  const vhChanged = virtualHost !== x.virtualHost;
+  const tlsChanged = !!choice.tls && !sameTls(choice.tls, x.tls);
+  if (vhChanged) setWildcardRule(after, host, virtualHost);
+  if (choice.tls && tlsChanged) setTls(after, choice.tls, host, { ...choice, host, virtualHost });
+  if (vhChanged || tlsChanged) setWildcardTls(after, host, virtualHost, (choice.tls ?? x.tls).mode === 'issuer');
   if (choice.annotations) {
     const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
     for (const k of Object.keys(listedAnnotations(x.ingress))) if (!(k in choice.annotations)) delete annotations[k];
@@ -776,10 +851,12 @@ const issuerWords = (i: IssuerRef) => `the ${i.kind} ${i.name}`;
 
 /** What an issuer on a final Ingress does, for the previews of Expose and of a TLS change. */
 function issuedLine(ing: Obj, host: string, issuer: IssuerRef, before: Tls | null): string {
-  const secret = tlsEntry(ing, host)?.secretName ?? tlsSecretName(ing.metadata.name);
+  const entry = tlsEntry(ing, host);
+  const secret = entry?.secretName ?? tlsSecretName(ing.metadata.name);
+  const names = words(entry?.hosts ?? [host]);
   if (before?.mode === 'issuer')
-    return `cert-manager issues a new certificate for ${host} from ${issuerWords(issuer)} instead of ${issuerWords(before.issuer)}, into the Secret ${secret}.`;
-  return `cert-manager issues a certificate for ${host} from ${issuerWords(issuer)} into the Secret ${secret}${
+    return `cert-manager issues a new certificate for ${names} from ${issuerWords(issuer)} instead of ${issuerWords(before.issuer)}, into the Secret ${secret}.`;
+  return `cert-manager issues a certificate for ${names} from ${issuerWords(issuer)} into the Secret ${secret}${
     before?.mode === 'secret' ? ', in place of the certificate it holds' : ''
   }. Until it is ready, https:// answers with the ingress controller's own certificate. Cairn adds no redirect and nothing that makes the route TLS-only.`;
 }
@@ -797,6 +874,11 @@ export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoi
   const tlsChanged = !sameTls(tls, was);
   const secrets = moved && !tlsChanged ? tlsSecrets(x.ingress, from) : [];
   const left = tlsChanged && tls.mode === 'controller' ? tlsSecrets(x.ingress, from) : [];
+  const virtualHost = choice.virtualHost ?? x.virtualHost;
+  // An issuer's certificate covers *.<host> once the TLS entry lists it: adding or dropping it makes cert-manager issue again.
+  const entryAfter = tlsEntry(after, host);
+  const reissued =
+    !tlsChanged && tls.mode === 'issuer' && !!entryAfter && (tlsEntry(x.ingress, from)?.hosts ?? []).includes(wildcard(from)) !== (entryAfter.hosts ?? []).includes(wildcard(host));
   return [
     moved &&
       `The ingress controller answers on http://${to} and https://${to}${from ? `, no longer on ${from}: clients configured with ${from} must move to the new host` : ''}.`,
@@ -814,8 +896,17 @@ export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoi
       `https:// answers with the ingress controller's own certificate: the TLS section for ${host}${
         was.mode === 'issuer' ? ` and the annotation naming ${issuerWords(was.issuer)} go, and cert-manager deletes the Certificate it made` : ' goes'
       }.${left.length ? ` The TLS Secret ${words(left)} stays: delete it yourself once nothing uses it.` : ''}`,
+    virtualHost &&
+      !x.virtualHost &&
+      `A second rule for ${wildcard(host)} serves buckets as host names too, virtual-host style: http://<bucket>.${host}. Path-style keeps working.`,
+    !virtualHost && x.virtualHost && `The rule for ${wildcard(from)} goes: buckets are reached path-style only, http://${host}/<bucket>.`,
+    reissued &&
+      tls.mode === 'issuer' &&
+      `cert-manager issues a new certificate for ${words(entryAfter?.hosts ?? [])} from ${issuerWords(tls.issuer)} into the Secret ${
+        entryAfter?.secretName
+      }: until it is ready, https:// has no valid certificate for ${virtualHost ? `the bucket hosts ${wildcard(host)}` : host}.`,
     x.kind === 'handMade' &&
-      `${x.ingress.metadata.name} was made by hand: Cairn changes only its class, host, TLS and listed annotations, and leaves every other field as it is.`,
+      `${x.ingress.metadata.name} was made by hand: Cairn changes only its class, host, TLS, wildcard rule and listed annotations, and leaves every other field as it is.`,
   ].filter((l): l is string => !!l);
 }
 
@@ -865,6 +956,7 @@ export function exposeConsequences(store: Obj, choice: ExposureChoice): string[]
   const tls = servedTls(ing, h);
   return [
     `The ingress controller of class ${choice.className} answers on http://${h} and https://${h} and passes every request to the Service ${rgwServiceName(n)}, port http. Buckets are reached path-style: http://${h}/<bucket>.`,
+    choice.virtualHost && `A second rule for ${wildcard(h)} serves buckets as host names too, virtual-host style: http://<bucket>.${h}.`,
     ip && `nip.io resolves ${h} to ${ip} for any client that can reach public DNS.`,
     tls.mode === 'issuer'
       ? issuedLine(ing, h, tls.issuer, null)
@@ -872,6 +964,233 @@ export function exposeConsequences(store: Obj, choice: ExposureChoice): string[]
     `${n} owns the Ingress: deleting ${n} deletes it.`,
     `Bucket claims and object store users keep the Cluster endpoint${cluster ? ` ${cluster}` : ''}: give the Exposed endpoint to clients outside the cluster yourself.`,
   ].filter((l): l is string => !!l);
+}
+
+/* ------------------------------- the store's accepted host names */
+
+/**
+ * The names apps inside the cluster reach the store's Service by, which
+ * Cairn lists next to an Exposure's host: once hosting.dnsNames is set, RGW
+ * refuses every host it does not list (Rook adds `<svc>.<ns>.svc` itself).
+ */
+function inClusterNames(store: Obj): string[] {
+  const svc = rgwServiceName(store.metadata.name);
+  const ns = store.metadata.namespace;
+  return [svc, `${svc}.${ns}`, `${svc}.${ns}.svc.cluster.local`];
+}
+
+/** The hosts the store's RGW accepts (spec.hosting.dnsNames); empty: any host. */
+const dnsNamesOf = (store: Obj): string[] => ((store.spec?.hosting?.dnsNames ?? []) as unknown[]).map(String);
+
+/**
+ * The store with its accepted host names (spec.hosting.dnsNames) changed,
+ * or null when they stay as they are. `add` lists a host and, with it, the
+ * Service's in-cluster names, so apps inside the cluster keep working;
+ * `remove` takes a host out, and Cairn's in-cluster names too once nothing
+ * else is left. Both: the new host takes the old one's place. Every other
+ * entry is kept, in its order, and the advertised endpoint is never touched
+ * (ADR-0001). Virtual-host style uses it, and so does adding a host
+ * missing from a list that is set.
+ */
+export function dnsNamesUpdate(store: Obj, change: { add?: string; remove?: string }): Obj | null {
+  const before = dnsNamesOf(store);
+  const cluster = inClusterNames(store);
+  const at = change.remove ? before.indexOf(change.remove) : -1;
+  let names = change.remove ? before.filter(n => n !== change.remove) : [...before];
+  if (change.add) {
+    if (!names.includes(change.add)) names.splice(at >= 0 ? at : names.length, 0, change.add);
+    for (const n of cluster) if (!names.includes(n)) names.push(n);
+  } else if (names.every(n => cluster.includes(n))) names = [];
+  if (names.length === before.length && names.every((n, i) => n === before[i])) return null;
+  const after: Obj = JSON.parse(JSON.stringify(store));
+  const hosting = { ...(after.spec.hosting ?? {}) };
+  if (names.length) hosting.dnsNames = names;
+  else delete hosting.dnsNames;
+  if (Object.keys(hosting).length) after.spec.hosting = hosting;
+  else delete after.spec.hosting;
+  return after;
+}
+
+/** The hosts an Ingress serves (its rule hosts), wildcards included. */
+const ruleHosts = (ing: Obj): string[] => ((ing.spec?.rules ?? []) as any[]).map(r => String(r?.host ?? '')).filter(Boolean);
+
+const same = (a: Obj, b: Obj) => a.metadata.namespace === b.metadata.namespace && a.metadata.name === b.metadata.name;
+
+/**
+ * What a change of the store's accepted host names means, one line each,
+ * for its preview: the gateways restart (Rook passes the names to RGW as an
+ * argument), which hosts RGW accepts afterwards, and the hosts of the
+ * store's Exposures it refuses. `before` null: a store being created, which
+ * has no gateway to restart yet. `ingresses`: the store's namespace, to
+ * find the Exposures; null when unknown.
+ */
+export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: Obj[] | null): string[] {
+  const n = after.metadata.name;
+  const names = dnsNamesOf(after);
+  const svc = `${rgwServiceName(n)}.${after.metadata.namespace}.svc`;
+  const old = before ? dnsNamesOf(before) : [];
+  const cluster = inClusterNames(after).filter(c => names.includes(c) && !old.includes(c));
+  const refused = names.length
+    ? storeExposures(after, ingresses ?? []).filter(x => x.host && !names.includes(x.host)).map(x => `${x.host} (Ingress ${x.ingress.metadata.name})`)
+    : [];
+  return [
+    before && `Every change to hosting.dnsNames restarts the gateways of ${n}: Rook passes the names to RGW as an argument. Requests in flight while a gateway restarts fail.`,
+    names.length
+      ? `${before ? 'Afterwards RGW' : 'RGW'} accepts only these hosts and refuses requests for any other: ${words(names)} (and ${svc}, which Rook adds itself).`
+      : `Afterwards no name is listed: RGW accepts requests for any host again.`,
+    cluster.length && `The Service's in-cluster names are listed too, so apps inside the cluster keep reaching ${n} by them: ${words(cluster)}.`,
+    refused.length && `RGW then refuses the host of ${words(refused)}: clients on it get errors until it is listed too.`,
+  ].filter((l): l is string => !!l);
+}
+
+/**
+ * One change preview of an Exposure change: the Ingress, or the store when
+ * its accepted host names (hosting.dnsNames) change with virtual-host
+ * style.
+ */
+export interface ExposureStep {
+  target: 'store' | 'ingress';
+  op: 'create' | 'update' | 'delete';
+  /** The object as it is (update, delete). */
+  before?: Obj;
+  /** The object as it will be (create, update). */
+  after?: Obj;
+  consequences: string[];
+  /** Above the diff of a second preview: what the first one left that only this one fixes. */
+  warning?: string;
+}
+
+/** The change previews of an Exposure change, in a row. */
+export interface ExposurePlan {
+  /** In order; none when nothing changes. */
+  steps: ExposureStep[];
+  /** What Cairn says when the first preview was applied and the second was not (cancelled, or closed after an error); null with one preview. */
+  stopped: { title: string; lines: string[] } | null;
+}
+
+/** "gains a and b", "loses c", "gains a and loses c". */
+function namesChange(before: Obj, after: Obj): string {
+  const b = dnsNamesOf(before);
+  const a = dnsNamesOf(after);
+  const added = a.filter(x => !b.includes(x));
+  const removed = b.filter(x => !a.includes(x));
+  return [added.length && `gains ${words(added)}`, removed.length && `loses ${words(removed)}`].filter(Boolean).join(' and ');
+}
+
+/** The store's preview for the host virtual-host style lists: `was` before, `will` after (null: none). */
+function storeStep(store: Obj, was: string | null, will: string | null, ingresses: Obj[] | null, except: Obj | null): ExposureStep | null {
+  if (was === will) return null;
+  const after = dnsNamesUpdate(store, { add: will ?? undefined, remove: was ?? undefined });
+  if (!after) return null;
+  // The Exposure being changed serves the new host once its own preview is applied.
+  const others = ingresses ? ingresses.filter(i => !except || !same(i, except)) : null;
+  return { target: 'store', op: 'update', before: store, after, consequences: dnsNamesConsequences(store, after, others) };
+}
+
+/** The Ingress's host: none before it is created or once it is deleted. */
+const servedHost = (ing: Obj | undefined): string | null => (ing ? ruleHosts(ing).find(h => !h.includes('*')) ?? null : null);
+
+/**
+ * The two previews in a row. The order follows one rule: the wildcard rule
+ * exists only while RGW lists the host, so the store goes first when the
+ * option turns on; otherwise (off, a host change, Remove) the Ingress goes
+ * first. Each preview says what the other does, and `stopped` what was
+ * applied and what was not when the second is not applied.
+ */
+function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, storeFirst: boolean): ExposurePlan {
+  if (!st) return { steps: [ingress], stopped: null };
+  const n = store.metadata.name;
+  const name = (ingress.after ?? ingress.before)?.metadata.name;
+  const change = `the hosting.dnsNames of ${n} ${namesChange(st.before as Obj, st.after as Obj)}`;
+  const listed = dnsNamesOf((storeFirst ? st.after : st.before) as Obj);
+  // What the Ingress serves once the first preview is applied, and whether RGW refuses it.
+  const served = storeFirst ? servedHost(ingress.before) : servedHost(ingress.after);
+  const refused = !!served && listed.length > 0 && !listed.includes(served);
+  const ingressText =
+    ingress.op === 'create'
+      ? `the Ingress ${name} for ${words(ruleHosts(ingress.after as Obj))}`
+      : ingress.op === 'delete'
+      ? `the removal of the Ingress ${name}`
+      : `the change of the Ingress ${name}, which then serves ${words(ruleHosts(ingress.after as Obj))}`;
+  if (storeFirst) {
+    const host = servedHost(ingress.after) ?? '';
+    st.consequences.push(`The Ingress's preview follows: ${ingressText}. The rule for ${wildcard(host)} exists only while RGW lists ${host}, so the store goes first.`);
+    ingress.consequences.push(`Since the previous preview the hosting.dnsNames of ${n} lists ${host}, so RGW takes the bucket from the host in http://<bucket>.${host}.`);
+  } else {
+    ingress.consequences.push(
+      `The store's preview follows: ${change}. That restarts the gateways of ${n}, and RGW refuses hosts not listed afterwards${
+        dnsNamesOf(st.after as Obj).length ? '' : ' (with none listed, it accepts any host)'
+      }.`
+    );
+    if (refused) st.warning = `The Ingress ${name} serves ${served} since the previous preview: RGW refuses ${served} until this change lists it.`;
+  }
+  // What Cairn meant to take out of the list and leaves in it.
+  const kept = dnsNamesOf(st.before as Obj).filter(x => !dnsNamesOf(st.after as Obj).includes(x));
+  const lines = [
+    `Applied: ${storeFirst ? change : ingressText}.`,
+    `Not applied: ${storeFirst ? ingressText : change}.`,
+    refused
+      ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish.`
+      : served && `${n} keeps answering on ${served}.`,
+    storeFirst
+      ? `${ingress.op === 'create' ? `Expose ${n}` : `Change the Exposure ${name}`} again to finish: the names are listed already, so only the Ingress's preview follows.`
+      : !refused && kept.length > 0 &&
+        `The hosting.dnsNames of ${n} still lists ${words(kept)}, so RGW keeps refusing hosts it does not list. Remove ${
+          kept.length === 1 ? 'it' : 'them'
+        } from the store yourself once nothing needs ${kept.length === 1 ? 'it' : 'them'}.`,
+  ].filter((l): l is string => !!l);
+  const title = refused
+    ? `RGW refuses ${served}`
+    : storeFirst
+    ? `The Ingress ${name} was not ${ingress.op === 'create' ? 'created' : 'changed'}`
+    : `The hosting.dnsNames of ${n} was not changed`;
+  return { steps: storeFirst ? [st, ingress] : [ingress, st], stopped: { title, lines } };
+}
+
+/**
+ * The previews of Expose from the store page: the Ingress; with
+ * virtual-host style, first the store's accepted host names (unless they
+ * are listed already, as the create-store form does for a new store).
+ * `ingresses`: the store's namespace, for the hosts RGW refuses afterwards.
+ */
+export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
+  const ingress: ExposureStep = { target: 'ingress', op: 'create', after: exposureIngress(store, choice), consequences: exposeConsequences(store, choice) };
+  return inRow(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, null) : null, true);
+}
+
+/**
+ * The previews of Change: the Ingress (exposureUpdate) and, when
+ * virtual-host style turns on or off or its host changes, the store's
+ * accepted host names. No step when nothing changes.
+ */
+export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
+  const after = exposureUpdate(x, choice);
+  const was = x.virtualHost ? x.host : null;
+  const will = choice.virtualHost ?? x.virtualHost ? choice.host || x.host : null;
+  const st = storeStep(store, was, will, ingresses, x.ingress);
+  if (!updatePatch(x.ingress, after).length) return { steps: st ? [st] : [], stopped: null };
+  const ingress: ExposureStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(store, x, choice) };
+  return inRow(store, ingress, st, !!will && !was);
+}
+
+/** The previews of Remove: the Ingress; with virtual-host style, then the store's accepted host names lose its host. */
+export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposurePlan {
+  const ingress: ExposureStep = { target: 'ingress', op: 'delete', before: x.ingress, consequences: removeConsequences(store, x) };
+  return inRow(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, x.ingress) : null, false);
+}
+
+/** Said on the virtual-host option: a wildcard certificate covers one label. */
+export const DOTTED_BUCKETS_NOTE =
+  'Bucket names with dots, such as my.bucket, do not work in virtual-host style with TLS: the certificate for *.<host> covers one label, so clients that verify it refuse <my.bucket>.<host>.';
+
+/**
+ * The note for the bucket name of a claim whose store serves buckets
+ * virtual-host style with TLS (an issuer's certificate, or a Secret's):
+ * a name with dots fails certificate verification there. Null otherwise.
+ */
+export function bucketNameNote(store: Obj | null | undefined, ingresses: Obj[]): string | null {
+  if (!store || !storeExposures(store, ingresses).some(x => x.virtualHost && x.tls.mode !== 'controller')) return null;
+  return `${store.metadata.name} serves buckets as host names with TLS: a name with dots fails certificate verification there, so use "-" instead.`;
 }
 
 /* ------------------------------------------- the endpoints Cairn shows */
