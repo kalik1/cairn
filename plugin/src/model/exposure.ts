@@ -302,3 +302,24 @@ export function exposeConsequences(store: Obj, choice: ExposureChoice): string[]
     `Bucket claims and object store users keep the Cluster endpoint${cluster ? ` ${cluster}` : ''}: give the Exposed endpoint to clients outside the cluster yourself.`,
   ].filter((l): l is string => !!l);
 }
+
+/* ------------------------------------------- the endpoints Cairn shows */
+
+/** A store's addresses, labelled as Cairn shows them on the store list, "Show keys" and bucket claims. */
+export interface StoreEndpoints {
+  /** Where the gateways answer inside the cluster, as Rook reports it; bucket claims and users get it. */
+  cluster: string[];
+  /** Where S3 clients outside the cluster reach it, from every Exposure of the store; null while unknown. */
+  exposed: string[] | null;
+}
+
+/**
+ * The Cluster endpoint and the Exposed endpoints of a store, each once.
+ * Every Exposure counts, whoever made it. `ingresses` is null while they
+ * cannot be read (loading, or the role may not list them): the Exposed
+ * endpoints are then unknown, which is not none.
+ */
+export function storeEndpoints(store: Obj, ingresses: Obj[] | null): StoreEndpoints {
+  const exposed = ingresses ? [...new Set(storeExposures(store, ingresses).flatMap(x => x.endpoints))] : null;
+  return { cluster: storeInfo(store, []).endpoints, exposed };
+}

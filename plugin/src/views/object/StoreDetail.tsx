@@ -43,7 +43,7 @@ import { Conditions, PhaseLabel, PodList, podState } from '../cephfs/formkit';
 import { Go } from '../cephfs/fsParts';
 import { openCreateUser, openExpose } from './objDialogs';
 import { ClaimsPanel, ClassesPanel } from './ObjectView';
-import { KeyCount, ShowKeys, StoreLive, useStoreLive } from './objParts';
+import { endpointRows, KeyCount, ShowKeys, StoreLive, useStoreEndpoints, useStoreLive } from './objParts';
 
 const TABS = ['overview', 'users', 'buckets', 'claims'] as const;
 type TabId = (typeof TABS)[number];
@@ -329,6 +329,7 @@ function UsersTab({ store, live }: { store: Obj; live: StoreLive }) {
   const [sel, setSel] = React.useState<string | null>(null);
   const canCreate = useCan(rookAttrs('create', 'cephobjectstoreusers', kube.ns));
   const canDelete = useCan(rookAttrs('delete', 'cephobjectstoreusers', kube.ns));
+  const endpoints = useStoreEndpoints(store);
   const current = rows.find(r => r.uid === sel) ?? null;
   const cols: Column<UserRow>[] = [
     { id: 'uid', header: 'User', cell: r => <Mono title={r.uid}>{r.uid}</Mono>, sort: r => r.uid, width: 300 },
@@ -421,7 +422,12 @@ function UsersTab({ store, live }: { store: Obj; live: StoreLive }) {
               ]}
             />
             {current.cr?.status?.info?.secretName ? (
-              <ShowKeys namespace={current.cr.metadata.namespace ?? kube.ns} secret={current.cr.status.info.secretName} what={`user ${current.uid}`} />
+              <ShowKeys
+                namespace={current.cr.metadata.namespace ?? kube.ns}
+                secret={current.cr.status.info.secretName}
+                what={`user ${current.uid}`}
+                endpoints={endpoints}
+              />
             ) : current.cr ? (
               <Box sx={{ fontSize: 13, color: t.muted }}>Rook has not written the key Secret yet.</Box>
             ) : (
@@ -528,6 +534,8 @@ function ClaimsTab({ store }: { store: Obj }) {
   const t = useTokens();
   const classes = storeClasses(store, kube.storageClasses.items);
   const claims = storeClaims(store, kube.bucketClaims.items, kube.storageClasses.items);
+  // A claim's Cluster endpoint is its store's: Rook writes it to the claim's ConfigMap, which Cairn does not read.
+  const endpoints = useStoreEndpoints(store);
   const [sel, setSel] = React.useState<string | null>(null);
   const current = claims.find(c => `${c.namespace}/${c.name}` === sel) ?? null;
   return (
@@ -555,10 +563,12 @@ function ClaimsTab({ store }: { store: Obj }) {
                   ['ObjectBucket', current.objectBucket ? <Mono key="o">{current.objectBucket}</Mono> : '—'],
                   ['ConfigMap', <Mono key="m">{`${current.namespace}/${current.configMapName}`}</Mono>],
                   ['Created', <When key="w" at={current.obc.metadata.creationTimestamp} />],
+                  // Once bound, "Show keys" shows them next to the keys.
+                  ...(current.phase === 'Bound' ? [] : endpointRows(endpoints)),
                 ]}
               />
               {current.phase === 'Bound' ? (
-                <ShowKeys namespace={current.namespace} secret={current.secretName} what={`claim ${current.name}`} />
+                <ShowKeys namespace={current.namespace} secret={current.secretName} what={`claim ${current.name}`} endpoints={endpoints} />
               ) : (
                 <Box sx={{ fontSize: 13, color: t.muted }}>The keys appear in the Secret {current.secretName} once the claim is bound.</Box>
               )}
