@@ -1,15 +1,16 @@
 /*
- * Create an object store, a user, a bucket StorageClass and a bucket
- * claim, and expose a store: forms that hand the object to the change
- * preview.
+ * Create an object store (exposed with it when asked), a user, a bucket
+ * StorageClass and a bucket claim, and expose a store: forms that hand the
+ * object to the change preview.
  */
 
 import Box from '@mui/material/Box';
 import React from 'react';
-import { exposeStore, useExposureContext } from '../../api/exposureOps';
+import { createStoreWithExposure, exposeStore, ingressAttrs, useExposureContext } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
-import { createBucketClass, createClaim, createStore, createUser } from '../../api/objectOps';
-import { exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
+import { createBucketClass, createClaim, createUser } from '../../api/objectOps';
+import { useCan } from '../../api/permissions';
+import { exposeOnCreateBlocker, exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
 import {
   bucketClaimObj,
   bucketClassObj,
@@ -29,6 +30,7 @@ import {
   userFormProblems,
 } from '../../model/object';
 import { Obj } from '../../model/types';
+import { Notice } from '../../ui/kit';
 import { Check, Choice, Field, FormDialog, FormSection, NumField, openForm, Row, useOsdHosts } from '../cephfs/formkit';
 import { ExposeFields } from './ExposeFields';
 
@@ -47,10 +49,22 @@ function CreateStoreDialog({ close }: { close: () => void }) {
   const taken = new Set(kube.objectStores.items.filter(s => s.metadata.namespace === kube.ns).map(s => s.metadata.name));
   const all = storeFormProblems(f, taken, hosts);
   const problems = tried ? all : f.name ? { name: all.name } : {};
+  // The Exposure section: off by default; the same fields, defaults and checks as Expose.
+  const [expose, setExpose] = React.useState(false);
+  const [xf, setXf] = React.useState(NEW_EXPOSURE);
+  const ctx = useExposureContext({ name: f.name, namespace: f.namespace });
+  const xview = exposureView(xf, ctx);
+  const canExpose = useCan(ingressAttrs('create', f.namespace));
+  const denied = canExpose ? null : `Your role does not allow creating Ingresses in ${f.namespace}: it takes cairn-admin there`;
+  // A denial that arrives late switches the section off.
+  const exposing = expose && canExpose;
+  const blocker = exposing ? exposeOnCreateBlocker(objectStoreCR(f), kube.ingresses.items) : null;
   const submit = async () => {
     setTried(true);
     if (Object.keys(all).length) return;
-    if (await createStore(objectStoreCR(f))) close();
+    if (exposing && (blocker || Object.keys(xview.problems).length)) return;
+    // Once the store exists the form closes, whatever the Exposure step does.
+    await createStoreWithExposure(objectStoreCR(f), exposing ? xview.choice : null, { onStoreCreated: close });
   };
   return (
     <FormDialog
@@ -112,6 +126,22 @@ function CreateStoreDialog({ close }: { close: () => void }) {
         checked={f.preservePools}
         onChange={preservePools => set({ preservePools })}
       />
+      <FormSection>Exposure</FormSection>
+      <Check
+        label="Expose the store outside the cluster"
+        name="store-expose"
+        checked={exposing}
+        onChange={setExpose}
+        disabled={!!denied}
+        help={
+          denied ??
+          `The ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(
+            f.name || '<name>'
+          )} that the store owns. Its change preview follows the store's. Off: the store answers only inside the cluster, on its Cluster endpoint.`
+        }
+      />
+      {blocker && <Notice tone="err">{blocker}</Notice>}
+      {exposing && <ExposeFields form={xf} view={xview} onChange={setXf} showProblems={tried} />}
     </FormDialog>
   );
 }

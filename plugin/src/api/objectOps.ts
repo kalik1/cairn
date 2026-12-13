@@ -30,13 +30,15 @@ export const userInfoQueries = (store: Obj, uids: string[]): CephQuery[] => uids
 
 export const USER_INFO_LIMIT = 100;
 
-const after = (refresh?: () => void, onDone?: () => void) => () => {
+/** After an apply: fresh object queries, then `onDone` with the API server's answer (the object created or changed). */
+const after = (refresh?: () => void, onDone?: (result: unknown) => void) => (result: unknown) => {
   invalidateCephQueries(OBJECT_KEY);
   refresh?.();
-  onDone?.();
+  onDone?.(result);
 };
 
-export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void } = {}): Promise<boolean> {
+/** `onDone` gets the created store as the API server answers it, with its uid. */
+export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (created: unknown) => void } = {}): Promise<boolean> {
   const gw = cr.spec?.gateway ?? {};
   const n = cr.metadata.name;
   return previewChange({
