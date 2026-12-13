@@ -1,4 +1,5 @@
 import {
+  addHostStep,
   bucketNameNote,
   certificateState,
   changeConsequences,
@@ -18,6 +19,7 @@ import {
   exposureView,
   k4allIngress,
   NEW_EXPOSURE,
+  refusedHostWarning,
   removeConsequences,
   removePlan,
   staleHost,
@@ -1358,5 +1360,102 @@ describe('a host change together with turning virtual-host style off, when the s
     expect(p.stopped?.lines.join('\n')).not.toMatch(/Change the Exposure .* again/);
     const on = changePlan(VHOST_STORE, vhost, exposureView({ ...changeForm(vhost), host: 's3.example.net' }, onK4all({ changing: VHOST_INGRESS })).choice, []);
     expect(on.stopped?.lines.join('\n')).toMatch(/Change the Exposure s3-test-store again, with no edit/);
+  });
+});
+
+describe("an Exposure's host missing from the store's accepted host names (hosting.dnsNames)", () => {
+  /* test-store after someone listed one host of their own in hosting.dnsNames. */
+  const LISTED: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.net'] } } };
+  const exposures = storeExposures(STORE, [CAIRN_INGRESS, HAND_MADE_INGRESS, SHARED_INGRESS]);
+
+  it('warns on every Exposure whose host the list lacks, Cairn\'s, made by hand or shared: RGW refuses requests for it', () => {
+    expect(exposures.map(x => x.kind)).toEqual(['cairn', 'handMade', 'shared']);
+    const [cairn, handMade, shared] = exposures.map(x => refusedHostWarning(LISTED, x));
+    expect(cairn).toMatch(/^RGW refuses requests for s3-test-store\.192\.0\.2\.10\.nip\.io: /);
+    expect(cairn).toMatch(/hosting\.dnsNames of test-store/);
+    expect(handMade).toMatch(/^RGW refuses requests for s3\.example\.org: /);
+    expect(shared).toMatch(/^RGW refuses requests for tools\.example\.org: /);
+  });
+
+  it('does not warn on a host the list names', () => {
+    // VHOST_STORE lists Cairn's host and s3.example.org, not tools.example.org.
+    expect(exposures.map(x => refusedHostWarning(VHOST_STORE, x) !== null)).toEqual([false, false, true]);
+  });
+
+  it('does not warn when the list is empty or not set: RGW accepts any host', () => {
+    const empty: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: [] } } };
+    for (const store of [STORE, empty, ADVERTISED_STORE]) expect(exposures.map(x => refusedHostWarning(store, x))).toEqual([null, null, null]);
+  });
+
+  it("does not warn on the advertised endpoint's name, which Rook adds to the list itself", () => {
+    const both: Obj = { ...ADVERTISED_STORE, spec: { ...ADVERTISED_STORE.spec, hosting: { ...ADVERTISED_STORE.spec.hosting, dnsNames: ['s3.example.net'] } } };
+    expect(exposures.map(x => refusedHostWarning(both, x) !== null)).toEqual([true, false, true]);
+  });
+
+  it('does not warn on an Exposure that serves any host: it has no host to list', () => {
+    const catchAll = { ...HAND_MADE_INGRESS, spec: { ingressClassName: 'traefik', defaultBackend: { service: { name: 'rook-ceph-rgw-test-store', port: { name: 'http' } } } } };
+    const [x] = storeExposures(STORE, [catchAll]);
+    expect(refusedHostWarning(LISTED, x)).toBeNull();
+  });
+});
+
+describe("Add: the store's preview that lists an Exposure's host RGW refuses", () => {
+  const LISTED: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.net'] } } };
+  const ingresses = [CAIRN_INGRESS, HAND_MADE_INGRESS, SHARED_INGRESS];
+  const [cairn, handMade, shared] = storeExposures(STORE, ingresses);
+  const text = (lines: string[]) => lines.join('\n');
+
+  it("adds the host, with the Service's in-cluster names, and keeps every other entry", () => {
+    const step = addHostStep(LISTED, handMade, ingresses);
+    expect(step).toMatchObject({ target: 'store', op: 'update', before: LISTED });
+    expect(step?.after?.spec.hosting.dnsNames).toEqual([
+      's3.example.net',
+      's3.example.org',
+      'rook-ceph-rgw-test-store',
+      'rook-ceph-rgw-test-store.rook-ceph',
+      'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local',
+    ]);
+  });
+
+  it('is patched as the whole list, with a test of the list read', () => {
+    const step = addHostStep(LISTED, handMade, ingresses);
+    expect(updatePatch(LISTED, step?.after as Obj)).toEqual([
+      { op: 'test', path: '/spec/hosting/dnsNames', value: ['s3.example.net'] },
+      {
+        op: 'replace',
+        path: '/spec/hosting/dnsNames',
+        value: ['s3.example.net', 's3.example.org', 'rook-ceph-rgw-test-store', 'rook-ceph-rgw-test-store.rook-ceph', 'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local'],
+      },
+    ]);
+  });
+
+  it('says the host joins the list, the gateways restart, and which hosts RGW still refuses', () => {
+    const lines = text(addHostStep(LISTED, handMade, ingresses)?.consequences ?? []);
+    expect(lines).toMatch(/s3\.example\.org, the host of the Ingress s3-public, joins the list/);
+    expect(lines).toMatch(/restarts the gateways of test-store/);
+    expect(lines).toMatch(/in-cluster names are listed too/);
+    expect(lines).toMatch(/refuses the host of s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\) and tools\.example\.org \(Ingress storage-tools\)/);
+    expect(lines).not.toMatch(/\(Ingress s3-public\)/);
+  });
+
+  it("adds only the host where the in-cluster names are listed already, a shared Exposure's too", () => {
+    const step = addHostStep(VHOST_STORE, shared, ingresses);
+    expect(step?.after?.spec.hosting.dnsNames).toEqual([...VHOST_STORE.spec.hosting.dnsNames, 'tools.example.org']);
+    expect(text(step?.consequences ?? [])).not.toMatch(/in-cluster names/);
+  });
+
+  it("names the advertised endpoint's name among those Rook adds itself, and does not count its Exposure as refused", () => {
+    const both: Obj = { ...ADVERTISED_STORE, spec: { ...ADVERTISED_STORE.spec, hosting: { ...ADVERTISED_STORE.spec.hosting, dnsNames: ['s3.example.net'] } } };
+    const lines = text(addHostStep(both, cairn, ingresses)?.consequences ?? []);
+    expect(lines).toMatch(/\(and rook-ceph-rgw-test-store\.rook-ceph\.svc and s3\.example\.org, which Rook adds itself\)/);
+    expect(lines).toMatch(/refuses the host of tools\.example\.org \(Ingress storage-tools\):/);
+    expect(lines).not.toMatch(/\(Ingress s3-public\)/);
+  });
+
+  it('is none when RGW accepts the host as the store is read now: listed meanwhile, or the list no longer set', () => {
+    expect(addHostStep(VHOST_STORE, cairn, ingresses)).toBeNull();
+    expect(addHostStep(VHOST_STORE, handMade, ingresses)).toBeNull();
+    // Adding to a list that is not set would set it, and RGW would refuse every other host.
+    expect(addHostStep(STORE, handMade, ingresses)).toBeNull();
   });
 });

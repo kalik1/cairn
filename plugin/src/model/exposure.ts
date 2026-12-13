@@ -15,6 +15,9 @@
  * host, with the Service's in-cluster names, in the store's accepted host
  * names (hosting.dnsNames); a change that touches both the store and the
  * Ingress is two change previews in a row, in the order the plans say.
+ * Once that list is set RGW refuses every host it does not name: an
+ * Exposure of any kind whose host is missing gets a warning, and "Add"
+ * lists the host (one preview, on the store).
  * Cairn never adds a redirect, nor anything that makes the router
  * TLS-only. The store's advertised endpoint is never touched (ADR-0001).
  */
@@ -982,6 +985,35 @@ function inClusterNames(store: Obj): string[] {
 /** The hosts the store's RGW accepts (spec.hosting.dnsNames); empty: any host. */
 const dnsNamesOf = (store: Obj): string[] => ((store.spec?.hosting?.dnsNames ?? []) as unknown[]).map(String);
 
+/** The names Rook adds to a set list itself: the Service's `<svc>.<ns>.svc`, and the advertised endpoint's name when there is one. */
+function namesRookAdds(store: Obj): string[] {
+  const advertised = store.spec?.hosting?.advertiseEndpoint?.dnsName;
+  return [`${rgwServiceName(store.metadata.name)}.${store.metadata.namespace}.svc`, ...(advertised ? [String(advertised)] : [])];
+}
+
+/**
+ * RGW refuses requests for the Exposure's host: the store's list is set and
+ * names it nowhere, nor does Rook add it. An Exposure that serves any host
+ * has none to list. The one test the store page's warning and the change
+ * previews share.
+ */
+function refuses(store: Obj, x: Exposure): boolean {
+  const names = dnsNamesOf(store);
+  return names.length > 0 && !!x.host && ![...names, ...namesRookAdds(store)].includes(x.host);
+}
+
+/**
+ * The warning on an Exposure whose host RGW refuses: the store's
+ * hosting.dnsNames is set and does not list it, as for an Ingress made by
+ * hand after the list was set. Every kind of Exposure gets it; "Add" lists
+ * the host (addHostStep). Null while RGW accepts the host: no list, or
+ * listed.
+ */
+export function refusedHostWarning(store: Obj, x: Exposure): string | null {
+  if (!refuses(store, x)) return null;
+  return `RGW refuses requests for ${x.host}: the hosting.dnsNames of ${store.metadata.name} is set and does not list it, and RGW accepts only the hosts listed there. Clients on ${x.host} get errors until it is listed.`;
+}
+
 /**
  * The store with its accepted host names (spec.hosting.dnsNames) changed,
  * or null when they stay as they are. `add` lists a host and, with it, the
@@ -1027,16 +1059,16 @@ const same = (a: Obj, b: Obj) => a.metadata.namespace === b.metadata.namespace &
 export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: Obj[] | null): string[] {
   const n = after.metadata.name;
   const names = dnsNamesOf(after);
-  const svc = `${rgwServiceName(n)}.${after.metadata.namespace}.svc`;
   const old = before ? dnsNamesOf(before) : [];
   const cluster = inClusterNames(after).filter(c => names.includes(c) && !old.includes(c));
-  const refused = names.length
-    ? storeExposures(after, ingresses ?? []).filter(x => x.host && !names.includes(x.host)).map(x => `${x.host} (Ingress ${x.ingress.metadata.name})`)
-    : [];
+  const added = namesRookAdds(after).filter(x => !names.includes(x));
+  const refused = storeExposures(after, ingresses ?? [])
+    .filter(x => refuses(after, x))
+    .map(x => `${x.host} (Ingress ${x.ingress.metadata.name})`);
   return [
     before && `Every change to hosting.dnsNames restarts the gateways of ${n}: Rook passes the names to RGW as an argument. Requests in flight while a gateway restarts fail.`,
     names.length
-      ? `${before ? 'Afterwards RGW' : 'RGW'} accepts only these hosts and refuses requests for any other: ${words(names)} (and ${svc}, which Rook adds itself).`
+      ? `${before ? 'Afterwards RGW' : 'RGW'} accepts only these hosts and refuses requests for any other: ${words(names)}${added.length ? ` (and ${words(added)}, which Rook adds itself)` : ''}.`
       : `Afterwards no name is listed: RGW accepts requests for any host again.`,
     cluster.length && `The Service's in-cluster names are listed too, so apps inside the cluster keep reaching ${n} by them: ${words(cluster)}.`,
     refused.length && `RGW then refuses the host of ${words(refused)}: clients on it get errors until it is listed too.`,
@@ -1200,6 +1232,29 @@ export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingr
 export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposurePlan {
   const ingress: ExposureStep = { target: 'ingress', op: 'delete', before: x.ingress, consequences: removeConsequences(store, x) };
   return inRow(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, { before: x.ingress, after: null }) : null, false);
+}
+
+/**
+ * The preview of "Add" on an Exposure whose host RGW refuses: the store's
+ * hosting.dnsNames gains the host, with the Service's in-cluster names
+ * (dnsNamesUpdate). Null unless RGW refuses the host on the store as read
+ * now: listed meanwhile, or the list no longer set (adding would set it,
+ * and RGW would refuse every other host). `ingresses`: the store's
+ * namespace, for the hosts RGW still refuses afterwards.
+ */
+export function addHostStep(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposureStep | null {
+  const after = refuses(store, x) ? dnsNamesUpdate(store, { add: x.host }) : null;
+  if (!after) return null;
+  return {
+    target: 'store',
+    op: 'update',
+    before: store,
+    after,
+    consequences: [
+      `${x.host}, the host of the Ingress ${x.ingress.metadata.name}, joins the list: once the gateways restart, RGW accepts requests for it.`,
+      ...dnsNamesConsequences(store, after, ingresses),
+    ],
+  };
 }
 
 /** Said on the virtual-host option: a wildcard certificate covers one label. */

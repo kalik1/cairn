@@ -190,10 +190,10 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
       return;
     }
     if (!exposure) {
-      if (await exposeStore(store, view.choice, ingresses)) close();
+      if (await exposeStore(store, view.choice, ingresses, { onStoreChanged: kube.refresh })) close();
       return;
     }
-    const done = await changeExposure(store, exposure, view.choice, ingresses);
+    const done = await changeExposure(store, exposure, view.choice, ingresses, { onStoreChanged: kube.refresh });
     if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate, virtual-host style or the annotations first.');
     else if (done) close();
   };

@@ -3,17 +3,18 @@
  * (Cairn's, made by hand, shared) with its kind, Exposed endpoints and
  * certificate (the state of cert-manager's Certificate for an issuer),
  * virtual-host style buckets, Change and Remove on those Cairn may edit, the stale nip.io host warning
- * with "Update host", and Expose while Cairn has not exposed the store.
+ * with "Update host", the warning on a host RGW refuses (the store's hosting.dnsNames is set
+ * and does not list it) with "Add" on every kind, and Expose while Cairn has not exposed the store.
  * The decisions are in src/model/exposure.ts.
  */
 
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
-import { ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
+import { addAcceptedHost, ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { rookAttrs, useCan } from '../../api/permissions';
-import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, staleHost, storeExposures } from '../../model/exposure';
+import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, refusedHostWarning, staleHost, storeExposures } from '../../model/exposure';
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
 import { Mark } from '../../ui/Mark';
@@ -44,7 +45,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const canCreate = useCan(ingressAttrs('create', ns));
   const canPatch = useCan(ingressAttrs('patch', ns));
   const canDelete = useCan(ingressAttrs('delete', ns));
-  // Remove of an Exposure with virtual-host style also changes the store's accepted host names.
+  // Add, and Remove of an Exposure with virtual-host style, change the store's accepted host names.
   const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
   const list = kube.ingresses;
   const exposures = list.loaded && !list.forbidden ? storeExposures(store, list.items) : [];
@@ -54,6 +55,11 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   if (!list.loaded) return <Box sx={{ color: t.basaltMuted }}>Reading Ingresses…</Box>;
   const why = (ok: boolean, verb: string) =>
     deleting ? 'Rook is deleting it' : ok ? null : `Your role does not allow ${verb} Ingresses in ${ns}: it takes cairn-admin there`;
+  const addReason = deleting
+    ? 'Rook is deleting it'
+    : canPatchStore
+    ? null
+    : `Your role does not allow changing object stores in ${ns}: adding a host to the store's accepted host names takes cairn-editor`;
   return (
     <Box sx={{ display: 'grid', gap: 1.5 }}>
       {exposures.map(x => (
@@ -65,6 +71,8 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           ingresses={list.items}
           certificates={certificates}
           changeReason={why(canPatch, 'changing')}
+          addReason={addReason}
+          onStoreChanged={kube.refresh}
           removeReason={
             why(canDelete, 'deleting') ??
             (x.virtualHost && !canPatchStore
@@ -95,19 +103,26 @@ function ExposureRow({
   certificates,
   changeReason,
   removeReason,
+  addReason,
+  onStoreChanged,
 }: {
   store: Obj;
   x: Exposure;
   k4all: K4allIngress;
-  /** The Ingresses of the store's namespace, for the hosts RGW refuses after Remove. */
+  /** The Ingresses of the store's namespace, for the hosts RGW refuses after Remove or Add. */
   ingresses: Obj[];
   certificates: CertList;
   changeReason: string | null;
   removeReason: string | null;
+  /** Why Add (which patches the store, not the Ingress) is disabled, or null. */
+  addReason: string | null;
+  /** After a store preview is applied (Add, Remove with virtual-host style): the store list is polled, so the page reads it again. */
+  onStoreChanged: () => void;
 }) {
   const t = useTokens();
   const editable = x.kind !== 'shared';
   const stale = staleHost(x, store.metadata.name, k4all);
+  const refused = refusedHostWarning(store, x);
   return (
     <Box sx={{ display: 'grid', gap: 0.5, minWidth: 0 }}>
       <Box sx={{ fontFamily: t.font.mono, overflowWrap: 'anywhere' }}>
@@ -124,7 +139,7 @@ function ExposureRow({
             <Action icon="mdi:pencil-outline" onClick={() => openChangeExposure(store, x)} reason={changeReason} sx={BAND_ACTION}>
               Change
             </Action>
-            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses)} reason={removeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses, { onStoreChanged })} reason={removeReason} sx={BAND_ACTION}>
               Remove
             </Action>
           </>
@@ -142,6 +157,17 @@ function ExposureRow({
               Update host
             </Action>
           )}
+        </Box>
+      )}
+      {refused && (
+        <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap', fontSize: 12.5, color: STATE.warn }}>
+          <Icon icon="mdi:alert-outline" width={16} style={{ flex: 'none' }} />
+          <Box component="span" sx={{ flex: '1 1 16rem', minWidth: 0 }}>
+            {refused}
+          </Box>
+          <Action icon="mdi:plus" onClick={() => addAcceptedHost(store, x, ingresses, { onStoreChanged })} reason={addReason} sx={BAND_ACTION}>
+            Add
+          </Action>
         </Box>
       )}
     </Box>
