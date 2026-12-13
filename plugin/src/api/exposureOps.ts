@@ -9,7 +9,8 @@
  * Virtual-host style also changes the store's accepted host names
  * (hosting.dnsNames): Expose, Change and Remove then run the model's two
  * previews in a row (exposePlan, changePlan, removePlan), on the store as
- * the API server has it now.
+ * the API server has it now. "Add" lists the host of an Exposure that RGW
+ * refuses in the store's accepted host names, on the store read again too.
  * cert-manager's issuers and Certificates are polled, and only once
  * discovery says the cert-manager.io group is served: without cert-manager
  * nothing is read and only the controller's certificate is offered.
@@ -17,6 +18,7 @@
 
 import React from 'react';
 import {
+  addHostStep,
   CertList,
   changePlan,
   dnsNamesConsequences,
@@ -246,6 +248,32 @@ export async function removeExposure(store: Obj, x: Exposure, ingresses: Obj[] |
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
   }));
   return done === true;
+}
+
+/**
+ * "Add" on an Exposure whose host RGW refuses: previews adding the host,
+ * with the Service's in-cluster names, to the store's accepted host names
+ * (hosting.dnsNames), on the store as the API server has it now. When RGW
+ * accepts the host there already (listed meanwhile, or the list no longer
+ * set), says so instead. `onDone` runs after Apply, and after that answer:
+ * the store list is polled, so the page refreshes it. Resolves true once
+ * applied. `ingresses`: the store's namespace, for the hosts RGW still
+ * refuses.
+ */
+export async function addAcceptedHost(store: Obj, x: Exposure, ingresses: Obj[] | null, o: { onDone?: () => void } = {}): Promise<boolean> {
+  const s = await storeNow(store, true);
+  const n = s.metadata.name;
+  const step = addHostStep(s, x, ingresses);
+  if (!step) {
+    await confirm({
+      infoOnly: true,
+      title: `RGW accepts ${x.host}`,
+      body: `Since the page read ${n}, its hosting.dnsNames lists ${x.host} or is no longer set: there is nothing to add.`,
+    });
+    o.onDone?.();
+    return false;
+  }
+  return previewChange({ ...storePreview(step), title: `Add ${x.host} to the accepted host names of ${n}`, action: 'Add host', onDone: () => o.onDone?.() });
 }
 
 /**
