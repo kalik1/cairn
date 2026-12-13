@@ -15,7 +15,7 @@ import { dropPriorCsi, onlyAes256k, rotateCsi, rotateDaemons, rotateMirrorPeer }
 import { CsiReadiness, KeySummary, LadderStep, nextStep, StepState } from '../../model/cephx';
 import { Figure } from '../../ui/kit';
 import { Mark } from '../../ui/Mark';
-import { STATE, StateTone, tabular } from '../../ui/tokens';
+import { bandButton, STATE, StateTone, tabular } from '../../ui/tokens';
 import { useTokens } from '../../ui/useTokens';
 
 const STEP_TONE: Record<StepState, StateTone> = { done: 'ok', todo: 'warn', partial: 'move', none: 'idle', unknown: 'idle' };
@@ -44,6 +44,8 @@ function BandButton({
   /** A repeat of a done step: a text button, not a call to action. */
   quiet?: boolean;
 }) {
+  const t = useTokens();
+  const band = bandButton(t);
   const btn = (
     <Button
       size="small"
@@ -53,12 +55,11 @@ function BandButton({
       sx={{
         textTransform: 'none',
         fontWeight: 550,
-        color: quiet ? '#93A4AE' : '#E8EEF1',
+        ...band,
+        color: quiet ? t.basaltMuted : t.basaltText,
         px: quiet ? 0.75 : undefined,
         ml: quiet ? -0.75 : undefined,
-        borderColor: danger ? `${STATE.warn}AA` : 'rgba(232,238,241,0.35)',
-        '&:hover': { borderColor: '#E8EEF1', background: 'rgba(255,255,255,0.06)' },
-        '&.Mui-disabled': { color: 'rgba(232,238,241,0.4)', borderColor: 'rgba(232,238,241,0.15)' },
+        borderColor: danger ? `${STATE.warn}AA` : band.borderColor,
         '&:focus-visible': { outline: `2px solid ${STATE.move}`, outlineOffset: 2 },
       }}
     >

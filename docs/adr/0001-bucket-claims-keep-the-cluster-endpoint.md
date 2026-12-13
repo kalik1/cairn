@@ -27,6 +27,8 @@ ingress hosts only go to `hosting.dnsNames`.
 
 - A user who sees only their own namespace gets the Exposed endpoint from an
   administrator, not from Kubernetes.
-- `hosting.dnsNames` is touched only for virtual-host style buckets. When it
-  is set, RGW refuses any host not listed, so Cairn lists the Exposure's host
-  and the Service's in-cluster names.
+- `hosting.dnsNames` is touched for virtual-host style buckets, and by "Add".
+  When it is set, RGW refuses any host not listed. Virtual-host style lists
+  the Exposure's host and the Service's in-cluster names. "Add" lists the
+  hosts of an Exposure of any kind that a set list lacks, and nothing else:
+  it never sets a list that is not set.

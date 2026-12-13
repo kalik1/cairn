@@ -52,7 +52,7 @@ describe('Exposures (Ingresses)', () => {
     expect(verbs('cairn-admin', 'networking.k8s.io', 'ingresses')).toEqual(['create', 'delete', 'patch', 'update']);
   });
 
-  it('no cluster-wide role writes Ingresses: an editor could publish any Service', () => {
+  it('no cluster-wide role writes Ingresses: an editor could expose any Service', () => {
     for (const role of ['cairn-viewer', 'cairn-editor', 'cairn-editor-rules'])
       expect(verbs(role, 'networking.k8s.io', 'ingresses').filter(v => !['get', 'list', 'watch'].includes(v))).toEqual([]);
     expect(verbs('cairn-admin', 'networking.k8s.io', 'ingressclasses')).toEqual([]);

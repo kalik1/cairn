@@ -19,6 +19,7 @@ import {
   exposureView,
   k4allIngress,
   NEW_EXPOSURE,
+  ownedIngress,
   refusedHostWarning,
   removeConsequences,
   removePlan,
@@ -80,6 +81,14 @@ describe("k4all's ingress address and class", () => {
     expect(k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES })).toEqual({ address: '192.0.2.10', className: 'traefik' });
   });
 
+  it("takes the dashboard host only from Headlamp's Ingress, named headlamp, in whatever namespace k4all runs Headlamp", () => {
+    const copied = { ...ARGO_INGRESS, metadata: { ...ARGO_INGRESS.metadata, annotations: { 'k4all.magesgate.com/dashboard-host': 'dashboard.198.51.100.7.nip.io' } } };
+    expect(k4allIngress({ k4all: true, ingresses: [copied] }).address).toBeNull();
+    expect(k4allIngress({ k4all: true, ingresses: [copied, HEADLAMP_INGRESS] }).address).toBe('192.0.2.10');
+    const moved = { ...HEADLAMP_INGRESS, metadata: { ...HEADLAMP_INGRESS.metadata, namespace: 'dashboards' } };
+    expect(k4allIngress({ k4all: true, ingresses: [moved] }).address).toBe('192.0.2.10');
+  });
+
   it('knows neither without k4all, even when an Ingress carries the annotation', () => {
     expect(k4allIngress({ k4all: false, ingresses: K4ALL_INGRESSES })).toEqual({ address: null, className: null });
   });
@@ -117,6 +126,17 @@ describe('the IngressClass of the Expose form', () => {
   it('says why there is nothing to choose', () => {
     expect(exposureView(NEW_EXPOSURE, offK4all({ classes: [] })).problems.className).toMatch(/no IngressClass/i);
     expect(exposureView(NEW_EXPOSURE, offK4all({ classes: null })).problems.className).toMatch(/role/i);
+  });
+
+  it('says it is reading the classes, or could not, rather than that there is none, and blocks until it has them', () => {
+    const reading = exposureView(NEW_EXPOSURE, offK4all({ classes: 'loading' }));
+    expect(reading.problems.className).toMatch(/^Reading the IngressClasses/);
+    const failed = exposureView(NEW_EXPOSURE, offK4all({ classes: 'failed' }));
+    expect(failed.problems.className).toMatch(/could not read the IngressClasses/);
+    for (const v of [reading, failed]) {
+      expect(v.classes).toEqual([]);
+      expect(v.problems.className).not.toMatch(/no IngressClass/i);
+    }
   });
 });
 
@@ -777,6 +797,21 @@ describe('a nip.io host with an old address', () => {
   });
 });
 
+describe("the Ingress a store owns: the band offers Expose only without one", () => {
+  it('is found by the owner reference, whatever it routes to now: only to the store, to other Services too, or no longer to the store', () => {
+    const shared = { ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, rules: [...CAIRN_INGRESS.spec.rules, ...SHARED_INGRESS.spec.rules] } };
+    const elsewhere = { ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, rules: OTHER_STORE_INGRESS.spec.rules } };
+    for (const ing of [CAIRN_INGRESS, shared, elsewhere]) expect(ownedIngress(STORE, [HAND_MADE_INGRESS, ing])).toBe(ing);
+    expect(storeExposures(STORE, [shared]).map(x => x.kind)).toEqual(['shared']);
+  });
+
+  it('is none for Ingresses made by hand, one an earlier store of that name owned, or one in another namespace', () => {
+    const stale = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, ownerReferences: [{ ...CAIRN_INGRESS.metadata.ownerReferences![0], uid: 'gone' }] } };
+    const apps = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, namespace: 'apps' } };
+    expect(ownedIngress(STORE, [HAND_MADE_INGRESS, SHARED_INGRESS, stale, apps, OTHER_STORE_INGRESS])).toBeNull();
+  });
+});
+
 describe('whether a store can be exposed', () => {
   it('can, once per store', () => {
     expect(exposeBlocker(STORE, [OTHER_STORE_INGRESS])).toBeNull();
@@ -828,7 +863,7 @@ describe('what Expose means, for the change preview', () => {
 describe('what Change and Remove mean, for the change preview', () => {
   const [cairn, handMade] = storeExposures(STORE, [CAIRN_INGRESS, HAND_MADE_INGRESS]);
   const changed = (x: Exposure, f: Partial<ExposureForm>) =>
-    changeConsequences(STORE, x, exposureView({ ...changeForm(x), ...f }, offK4all({ classes: K4ALL_CLASSES, changing: x.ingress })).choice).join('\n');
+    changeConsequences(x, exposureView({ ...changeForm(x), ...f }, offK4all({ classes: K4ALL_CLASSES, changing: x.ingress })).choice).join('\n');
 
   it('says which Exposed endpoints a host change gives and takes away', () => {
     const lines = changed(cairn, { host: 's3.example.org' });
@@ -961,6 +996,10 @@ describe('exposing a store while creating it', () => {
     const handMade = { ...CAIRN_INGRESS, metadata: { name: 's3-test-store', namespace: 'rook-ceph', uid: 'x' } };
     expect(exposeOnCreateBlocker(NEW_STORE, [handMade])).toMatch(/rook-ceph\/s3-test-store/);
     expect(exposeOnCreateBlocker(NEW_STORE, [CAIRN_INGRESS])).toMatch(/rook-ceph\/s3-test-store/);
+  });
+
+  it('cannot while the Ingresses of its namespace cannot be read: Cairn cannot tell whether s3-<store> is taken', () => {
+    expect(exposeOnCreateBlocker(NEW_STORE, null)).toMatch(/could not read the Ingresses of rook-ceph.*s3-test-store/);
   });
 
   it('exposes the store the API server just created, owned through the uid of its answer', () => {
@@ -1187,6 +1226,12 @@ describe('virtual-host style from the store page: the change previews in a row',
     expect(p.steps[1].warning).toMatch(/RGW refuses s3\.example\.net/);
   });
 
+  it('host change with the option on leaves a list that is not set alone: RGW accepts any host there', () => {
+    const p = changePlan(STORE, vhost, choiceOf(vhost, { host: 's3.example.net' }), [VHOST_INGRESS]);
+    expect(order(p)).toEqual(['ingress update']);
+    expect(p.steps[0].after?.spec.rules.map((r: any) => r.host)).toEqual(['s3.example.net', '*.s3.example.net']);
+  });
+
   it('Remove with the option on: the Ingress is deleted first, then the store loses the host', () => {
     const p = removePlan(VHOST_STORE, vhost, [VHOST_INGRESS]);
     expect(order(p)).toEqual(['ingress delete', 'store update']);
@@ -1274,6 +1319,18 @@ describe('virtual-host style from the store page: the change previews in a row',
       expect(text(s?.lines ?? [])).toMatch(/Add s3\.example\.net/);
     });
 
+    it("host change to the advertised endpoint's name: RGW accepts it (Rook adds it), so nothing is refused and no Add is promised", () => {
+      const advertised: Obj = {
+        ...VHOST_STORE,
+        spec: { ...VHOST_STORE.spec, hosting: { ...VHOST_STORE.spec.hosting, advertiseEndpoint: { dnsName: 's3.example.net', port: 443, useTls: true } } },
+      };
+      const p = changePlan(advertised, vhost, choiceOf(vhost, { host: 's3.example.net' }), [VHOST_INGRESS]);
+      expect(order(p)).toEqual(['ingress update', 'store update']);
+      expect(p.steps[1].warning).toBeUndefined();
+      expect(p.stopped?.title).not.toMatch(/RGW refuses/);
+      expect(text(p.stopped?.lines ?? [])).not.toMatch(/offers Add/);
+    });
+
     it('Remove: the Exposure is gone, the store still lists the names', () => {
       const s = removePlan(VHOST_STORE, vhost, []).stopped;
       expect(text(s?.lines ?? [])).toMatch(/Applied: .*Ingress s3-test-store/);
@@ -1333,16 +1390,16 @@ describe('virtual-host style off while the store lists names of its own', () => 
   });
 });
 
-describe('Change lists the host of virtual-host style when a set list lacks it', () => {
+describe('a set list that lacks the host of virtual-host style', () => {
   /* After a host change whose store preview was not applied: the Ingress serves s3.example.net, the store still lists the old host. */
   const moved = { ...VHOST_INGRESS, spec: { ...VHOST_INGRESS.spec, rules: VHOST_INGRESS.spec.rules.map((r: any) => ({ ...r, host: r.host.replace('s3-test-store.192.0.2.10.nip.io', 's3.example.net') })) } };
   const [x] = storeExposures(STORE, [moved]);
   const choice = exposureView(changeForm(x), onK4all({ changing: moved })).choice;
 
-  it('with no edit: the store preview alone lists it', () => {
-    const p = changePlan(VHOST_STORE, x, choice, [moved]);
-    expect(p.steps.map(s => `${s.target} ${s.op}`)).toEqual(['store update']);
-    expect(p.steps[0].after?.spec.hosting.dnsNames).toEqual([...VHOST_STORE.spec.hosting.dnsNames, 's3.example.net']);
+  it("is listed by the band's Add, not by Change: Change with no edit has nothing to change", () => {
+    expect(changePlan(VHOST_STORE, x, choice, [moved]).steps).toEqual([]);
+    expect(refusedHostWarning(VHOST_STORE, x)).toMatch(/^RGW refuses requests for s3\.example\.net: /);
+    expect(addHostStep(VHOST_STORE, x, [moved])?.after?.spec.hosting.dnsNames).toEqual([...VHOST_STORE.spec.hosting.dnsNames, 's3.example.net']);
   });
 
   it('leaves a list that is not set alone: only turning the option on sets it', () => {
@@ -1351,17 +1408,25 @@ describe('Change lists the host of virtual-host style when a set list lacks it',
 });
 
 describe('a host change together with turning virtual-host style off, when the store preview is not applied', () => {
-  it('says RGW refuses the new host, without promising that Change lists it', () => {
+  it("says RGW refuses the new host, and points to the band's Add, with the option off or on", () => {
     const [vhost] = storeExposures(STORE, [VHOST_INGRESS]);
     const choice = exposureView({ ...changeForm(vhost), virtualHost: false, host: 's3.example.net' }, onK4all({ changing: VHOST_INGRESS })).choice;
     const p = changePlan(VHOST_STORE, vhost, choice, []);
     expect(p.steps.map(s => s.target)).toEqual(['ingress', 'store']);
     expect(p.stopped?.title).toMatch(/RGW refuses s3\.example\.net/);
-    expect(p.stopped?.lines.join('\n')).not.toMatch(/Change the Exposure .* again/);
     const on = changePlan(VHOST_STORE, vhost, exposureView({ ...changeForm(vhost), host: 's3.example.net' }, onK4all({ changing: VHOST_INGRESS })).choice, []);
-    expect(on.stopped?.lines.join('\n')).toMatch(/Change the Exposure s3-test-store again, with no edit/);
+    for (const lines of [p.stopped?.lines, on.stopped?.lines].map(l => (l ?? []).join('\n'))) {
+      expect(lines).toMatch(/store page warns on the Exposure s3-test-store and offers Add/);
+      expect(lines).not.toMatch(/Change the Exposure .* again/);
+    }
   });
 });
+
+/* An Ingress made by hand that serves test-store on two hosts. */
+const TWO_HOSTS_INGRESS: Obj = {
+  ...HAND_MADE_INGRESS,
+  spec: { ...HAND_MADE_INGRESS.spec, rules: [...HAND_MADE_INGRESS.spec.rules, { ...HAND_MADE_INGRESS.spec.rules[0], host: 's3.lab.example.org' }] },
+};
 
 describe("an Exposure's host missing from the store's accepted host names (hosting.dnsNames)", () => {
   /* test-store after someone listed one host of their own in hosting.dnsNames. */
@@ -1375,6 +1440,20 @@ describe("an Exposure's host missing from the store's accepted host names (hosti
     expect(cairn).toMatch(/hosting\.dnsNames of test-store/);
     expect(handMade).toMatch(/^RGW refuses requests for s3\.example\.org: /);
     expect(shared).toMatch(/^RGW refuses requests for tools\.example\.org: /);
+  });
+
+  it('checks every host of the Exposure, not only the first', () => {
+    const [x] = storeExposures(STORE, [TWO_HOSTS_INGRESS]);
+    const first: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.org'] } } };
+    expect(refusedHostWarning(first, x)).toMatch(/^RGW refuses requests for s3\.lab\.example\.org: .*does not list it,/);
+    expect(refusedHostWarning(LISTED, x)).toMatch(/^RGW refuses requests for s3\.example\.org and s3\.lab\.example\.org: .*does not list them,/);
+    const both: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.lab.example.org', 's3.example.org'] } } };
+    expect(refusedHostWarning(both, x)).toBeNull();
+  });
+
+  it("names each refused host of the store's other Exposures in a preview of the list", () => {
+    const lines = dnsNamesConsequences(STORE, LISTED, [TWO_HOSTS_INGRESS]).join('\n');
+    expect(lines).toMatch(/refuses the host of s3\.example\.org \(Ingress s3-public\) and s3\.lab\.example\.org \(Ingress s3-public\)/);
   });
 
   it('does not warn on a host the list names', () => {
@@ -1405,27 +1484,25 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
   const [cairn, handMade, shared] = storeExposures(STORE, ingresses);
   const text = (lines: string[]) => lines.join('\n');
 
-  it("adds the host, with the Service's in-cluster names, and keeps every other entry", () => {
+  it('adds only the host, after every entry listed: the list is set already, and Add widens it no further', () => {
     const step = addHostStep(LISTED, handMade, ingresses);
     expect(step).toMatchObject({ target: 'store', op: 'update', before: LISTED });
-    expect(step?.after?.spec.hosting.dnsNames).toEqual([
-      's3.example.net',
-      's3.example.org',
-      'rook-ceph-rgw-test-store',
-      'rook-ceph-rgw-test-store.rook-ceph',
-      'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local',
-    ]);
+    expect(step?.after?.spec.hosting.dnsNames).toEqual(['s3.example.net', 's3.example.org']);
+  });
+
+  it('adds every host of the Exposure that the list lacks, and only those', () => {
+    const [x] = storeExposures(STORE, [TWO_HOSTS_INGRESS]);
+    const first: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.org'] } } };
+    expect(addHostStep(first, x, [TWO_HOSTS_INGRESS])?.after?.spec.hosting.dnsNames).toEqual(['s3.example.org', 's3.lab.example.org']);
+    expect(addHostStep(LISTED, x, [TWO_HOSTS_INGRESS])?.after?.spec.hosting.dnsNames).toEqual(['s3.example.net', 's3.example.org', 's3.lab.example.org']);
+    expect(text(addHostStep(LISTED, x, [TWO_HOSTS_INGRESS])?.consequences ?? [])).toMatch(/s3\.example\.org and s3\.lab\.example\.org, the hosts of the Ingress s3-public, join the list/);
   });
 
   it('is patched as the whole list, with a test of the list read', () => {
     const step = addHostStep(LISTED, handMade, ingresses);
     expect(updatePatch(LISTED, step?.after as Obj)).toEqual([
       { op: 'test', path: '/spec/hosting/dnsNames', value: ['s3.example.net'] },
-      {
-        op: 'replace',
-        path: '/spec/hosting/dnsNames',
-        value: ['s3.example.net', 's3.example.org', 'rook-ceph-rgw-test-store', 'rook-ceph-rgw-test-store.rook-ceph', 'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local'],
-      },
+      { op: 'replace', path: '/spec/hosting/dnsNames', value: ['s3.example.net', 's3.example.org'] },
     ]);
   });
 
@@ -1433,12 +1510,12 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
     const lines = text(addHostStep(LISTED, handMade, ingresses)?.consequences ?? []);
     expect(lines).toMatch(/s3\.example\.org, the host of the Ingress s3-public, joins the list/);
     expect(lines).toMatch(/restarts the gateways of test-store/);
-    expect(lines).toMatch(/in-cluster names are listed too/);
+    expect(lines).not.toMatch(/in-cluster names/);
     expect(lines).toMatch(/refuses the host of s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\) and tools\.example\.org \(Ingress storage-tools\)/);
     expect(lines).not.toMatch(/\(Ingress s3-public\)/);
   });
 
-  it("adds only the host where the in-cluster names are listed already, a shared Exposure's too", () => {
+  it("adds a shared Exposure's host too, after the entries listed", () => {
     const step = addHostStep(VHOST_STORE, shared, ingresses);
     expect(step?.after?.spec.hosting.dnsNames).toEqual([...VHOST_STORE.spec.hosting.dnsNames, 'tools.example.org']);
     expect(text(step?.consequences ?? [])).not.toMatch(/in-cluster names/);

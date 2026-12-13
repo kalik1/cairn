@@ -275,6 +275,16 @@ export function storeClasses(store: Obj, storageClasses: Obj[]): Obj[] {
   });
 }
 
+/**
+ * The object store, among `stores`, that a bucket StorageClass points at:
+ * by name, in the namespace the class names (`namespace` when it names
+ * none). Undefined for none of them, or a class that names no store.
+ */
+export function storeOfClass(sc: Obj | undefined, stores: Obj[], namespace: string): Obj | undefined {
+  const s = sc ? classStore(sc) : null;
+  return s ? stores.find(store => store.metadata.name === s.name && store.metadata.namespace === (s.namespace || namespace)) : undefined;
+}
+
 export interface Claim {
   obc: Obj;
   name: string;

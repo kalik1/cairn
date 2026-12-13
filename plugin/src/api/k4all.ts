@@ -4,36 +4,18 @@
  * src/model/ownership.ts).
  */
 
-import React from 'react';
 import { K4ALL_GROUP } from '../model/ownership';
-import { currentCluster, kreq } from './client';
+import { apiGroupServed, DiscoveryRead, useApiGroupServed } from './discovery';
 
-const cache = new Map<string, Promise<boolean>>();
+/** Discovery is open to every authenticated user: 200 when the group exists, and a 403 says so too. Every answer is kept for the session. */
+const k4allAnswer: DiscoveryRead = status => status === 200 || status === 403;
 
-/** k4all runs the current cluster. Discovery is open to every authenticated user: 200 when the group exists. */
+/** k4all runs the current cluster. */
 export function isK4all(): Promise<boolean> {
-  const cluster = currentCluster();
-  let p = cache.get(cluster);
-  if (!p) {
-    p = kreq(`/apis/${K4ALL_GROUP}`).then(
-      () => true,
-      (e: any) => e?.status === 403
-    );
-    cache.set(cluster, p);
-  }
-  return p;
+  return apiGroupServed(K4ALL_GROUP, k4allAnswer).then(v => v === true);
 }
 
 /** k4all runs the current cluster; false until discovery answers. */
 export function useK4all(): boolean {
-  const [on, setOn] = React.useState(false);
-  const cluster = currentCluster();
-  React.useEffect(() => {
-    let alive = true;
-    isK4all().then(v => alive && setOn(v));
-    return () => {
-      alive = false;
-    };
-  }, [cluster]);
-  return on;
+  return useApiGroupServed(K4ALL_GROUP, k4allAnswer) === true;
 }

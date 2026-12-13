@@ -11,7 +11,7 @@ import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import React from 'react';
 import { useCeph } from '../../api/ceph';
-import { useKube } from '../../api/kube';
+import { readItems, useKube } from '../../api/kube';
 import { deleteStore, deleteUser } from '../../api/objectOps';
 import { rookAttrs, useCan } from '../../api/permissions';
 import { storeDeleteConsequences } from '../../model/exposure';
@@ -85,8 +85,7 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
       confirm({ infoOnly: true, title: `${name} cannot be deleted yet`, consequences: why });
       return;
     }
-    const ingresses = kube.ingresses.loaded && !kube.ingresses.error && !kube.ingresses.forbidden ? kube.ingresses.items : null;
-    deleteStore(store, { onDone: () => nav.go('object'), exposures: storeDeleteConsequences(store, ingresses) });
+    deleteStore(store, { onDone: () => nav.go('object'), exposures: storeDeleteConsequences(store, readItems(kube.ingresses)) });
   };
 
   return (

@@ -21,7 +21,7 @@
 #                  and creates, changes and removes its Ingresses: an object
 #                  store's Exposure, which makes the store reachable from
 #                  outside the cluster. Ingress writes stay in that namespace:
-#                  a cluster-wide write would let any editor publish any Service.
+#                  a cluster-wide write would let any editor expose any Service.
 #                  Virtual-host style buckets on an Exposure also patch the
 #                  store's accepted host names (hosting.dnsNames): that takes
 #                  cairn-editor, which cairn-admin is bound with.

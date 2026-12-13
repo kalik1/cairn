@@ -100,10 +100,11 @@ export function ExposeFields({
         checked={choice.virtualHost}
         onChange={virtualHost => onChange({ ...form, virtualHost })}
         disabled={!!virtualHostReason}
-        help={
-          virtualHostReason ??
-          `Buckets also answer as <bucket>.${choice.host || '<host>'}: a second rule for *.<host> on the Ingress, and the host with the Service's in-cluster names in the store's accepted host names (hosting.dnsNames). RGW then refuses hosts not listed, and every change to that list restarts the gateways. ${DOTTED_BUCKETS_NOTE}`
-        }
+        help={`${
+          virtualHostReason
+            ? `${virtualHostReason}.`
+            : `Buckets also answer as <bucket>.${choice.host || '<host>'}: a second rule for *.<host> on the Ingress, and the host with the Service's in-cluster names in the store's accepted host names (hosting.dnsNames). RGW then refuses hosts not listed, and every change to that list restarts the gateways.`
+        } ${DOTTED_BUCKETS_NOTE}`}
       />
       {view.warnings.map(w => (
         <Notice key={w} tone="warn">
