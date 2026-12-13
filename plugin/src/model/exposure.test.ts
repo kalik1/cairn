@@ -1444,6 +1444,14 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
     expect(text(step?.consequences ?? [])).not.toMatch(/in-cluster names/);
   });
 
+  it("names the advertised endpoint's name among those Rook adds itself, and does not count its Exposure as refused", () => {
+    const both: Obj = { ...ADVERTISED_STORE, spec: { ...ADVERTISED_STORE.spec, hosting: { ...ADVERTISED_STORE.spec.hosting, dnsNames: ['s3.example.net'] } } };
+    const lines = text(addHostStep(both, cairn, ingresses)?.consequences ?? []);
+    expect(lines).toMatch(/\(and rook-ceph-rgw-test-store\.rook-ceph\.svc and s3\.example\.org, which Rook adds itself\)/);
+    expect(lines).toMatch(/refuses the host of tools\.example\.org \(Ingress storage-tools\):/);
+    expect(lines).not.toMatch(/\(Ingress s3-public\)/);
+  });
+
   it('is none when RGW accepts the host as the store is read now: listed meanwhile, or the list no longer set', () => {
     expect(addHostStep(VHOST_STORE, cairn, ingresses)).toBeNull();
     expect(addHostStep(VHOST_STORE, handMade, ingresses)).toBeNull();

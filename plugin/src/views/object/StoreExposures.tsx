@@ -72,7 +72,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           certificates={certificates}
           changeReason={why(canPatch, 'changing')}
           addReason={addReason}
-          onAdded={kube.refresh}
+          onStoreChanged={kube.refresh}
           removeReason={
             why(canDelete, 'deleting') ??
             (x.virtualHost && !canPatchStore
@@ -104,7 +104,7 @@ function ExposureRow({
   changeReason,
   removeReason,
   addReason,
-  onAdded,
+  onStoreChanged,
 }: {
   store: Obj;
   x: Exposure;
@@ -116,8 +116,8 @@ function ExposureRow({
   removeReason: string | null;
   /** Why Add (which patches the store, not the Ingress) is disabled, or null. */
   addReason: string | null;
-  /** After Add: the store list is polled, so the page reads it again. */
-  onAdded: () => void;
+  /** After a store preview is applied (Add, Remove with virtual-host style): the store list is polled, so the page reads it again. */
+  onStoreChanged: () => void;
 }) {
   const t = useTokens();
   const editable = x.kind !== 'shared';
@@ -139,7 +139,7 @@ function ExposureRow({
             <Action icon="mdi:pencil-outline" onClick={() => openChangeExposure(store, x)} reason={changeReason} sx={BAND_ACTION}>
               Change
             </Action>
-            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses)} reason={removeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses, { onStoreChanged })} reason={removeReason} sx={BAND_ACTION}>
               Remove
             </Action>
           </>
@@ -165,7 +165,7 @@ function ExposureRow({
           <Box component="span" sx={{ flex: '1 1 16rem', minWidth: 0 }}>
             {refused}
           </Box>
-          <Action icon="mdi:plus" onClick={() => addAcceptedHost(store, x, ingresses, { onDone: onAdded })} reason={addReason} sx={BAND_ACTION}>
+          <Action icon="mdi:plus" onClick={() => addAcceptedHost(store, x, ingresses, { onStoreChanged })} reason={addReason} sx={BAND_ACTION}>
             Add
           </Action>
         </Box>
