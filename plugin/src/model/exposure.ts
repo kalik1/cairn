@@ -341,11 +341,14 @@ function annotationsOf(rows: AnnotationRow[]): { annotations: Record<string, str
 /** The form's state: the choice with its defaults, and what is wrong with it. */
 export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureView {
   const classes = classOptions(ctx.classes ?? []);
-  const className = f.className ?? classes.find(c => c.isDefault)?.name ?? (classes.length === 1 ? classes[0].name : '');
+  // Change: an untouched class is the Ingress's own, none included (the default class serves it then).
+  const className =
+    f.className ??
+    (ctx.changing ? String(ctx.changing.spec?.ingressClassName ?? '') : classes.find(c => c.isDefault)?.name ?? (classes.length === 1 ? classes[0].name : ''));
   // Change: the Ingress's class stays a choice even when the cluster does not list it.
   if (className && !classes.some(c => c.name === className)) classes.push({ name: className, controller: null, isDefault: false });
   const problems: ExposureView['problems'] = {};
-  if (!className)
+  if (!className && !ctx.changing)
     problems.className =
       ctx.classes === null
         ? 'Your role does not allow listing IngressClasses: ask for cairn-viewer'
@@ -412,10 +415,14 @@ function listedAnnotations(ing: Obj): Record<string, string> {
   return Object.fromEntries(Object.entries(ing.metadata.annotations ?? {}).filter(([k]) => !HIDDEN_ANNOTATIONS.has(k)));
 }
 
-/** The Change form of an Exposure: its class, host and annotations; `host` replaces the host ("Update host"). */
+/**
+ * The Change form of an Exposure: its host and annotations, the class
+ * untouched (exposureView keeps the Ingress's own, with ExposureContext
+ * .changing); `host` replaces the host ("Update host").
+ */
 export function changeForm(x: Exposure, host?: string): ExposureForm {
   return {
-    className: x.className || null,
+    className: null,
     host: host ?? x.host,
     annotations: Object.entries(listedAnnotations(x.ingress)).map(([key, value]) => ({ key, value })),
   };

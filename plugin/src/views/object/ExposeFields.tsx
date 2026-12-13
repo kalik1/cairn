@@ -41,18 +41,22 @@ export function ExposeFields({
           label="IngressClass"
           value={choice.className}
           onChange={className => onChange({ ...form, className })}
-          options={view.classes.map(c => ({
-            value: c.name,
-            label: (
-              <span>
-                {c.name}
-                <Box component="span" sx={{ ml: 1, color: t.muted, fontSize: 12.5 }}>
-                  {c.controller}
-                  {c.isDefault ? ', the default' : ''}
-                </Box>
-              </span>
-            ),
-          }))}
+          options={[
+            // Change of an Ingress that names no class: keep it so.
+            ...(!choice.className && !problems.className ? [{ value: '', label: <span>None named: the default class serves it</span> }] : []),
+            ...view.classes.map(c => ({
+              value: c.name,
+              label: (
+                <span>
+                  {c.name}
+                  <Box component="span" sx={{ ml: 1, color: t.muted, fontSize: 12.5 }}>
+                    {c.controller}
+                    {c.isDefault ? ', the default' : ''}
+                  </Box>
+                </span>
+              ),
+            })),
+          ]}
           problem={showProblems || !view.classes.length ? problems.className : null}
           help="The ingress controller that serves the host"
         />

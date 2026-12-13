@@ -311,15 +311,17 @@ describe('changing an Exposure', () => {
   /* Cairn's Exposure after someone added a Traefik middleware to it with kubectl. */
   const MIDDLEWARE = 'traefik.ingress.kubernetes.io/router.middlewares';
   const annotated: Obj = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, annotations: { [MIDDLEWARE]: 'rook-ceph-limits@kubernetescrd' } } };
-  /* The patch Change sends: what applyChange computes from the Ingress before and after. */
-  const patchOf = (x: Exposure, f: ExposureForm, ctx = onK4all()) => jsonPatch(cleanForDiff(x.ingress), cleanForDiff(exposureUpdate(x, exposureView(f, ctx).choice)));
+  /* The patch Change sends: what applyChange computes from the Ingress before and after (the dialog passes the Ingress as `changing`). */
+  const patchOf = (x: Exposure, f: ExposureForm, ctx = onK4all()) =>
+    jsonPatch(cleanForDiff(x.ingress), cleanForDiff(exposureUpdate(x, exposureView(f, { ...ctx, changing: x.ingress }).choice)));
   const ruleTo = (host: string, port: Record<string, unknown>) => ({
     host,
     http: { paths: [{ backend: { service: { name: 'rook-ceph-rgw-test-store', port } }, path: '/', pathType: 'Prefix' }] },
   });
 
   it('starts from the Exposure: its class, its host and its annotations', () => {
-    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: 'traefik', host: 's3-test-store.192.0.2.10.nip.io', annotations: [] });
+    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: null, host: 's3-test-store.192.0.2.10.nip.io', annotations: [] });
+    expect(exposureView(changeForm(exposureOf(CAIRN_INGRESS)), offK4all({ changing: CAIRN_INGRESS })).choice.className).toBe('traefik');
     expect(changeForm(exposureOf(HAND_MADE_INGRESS)).annotations).toEqual([
       { key: 'cert-manager.io/cluster-issuer', value: 'lab-ca' },
       { key: 'team.example.org/owner', value: 'storage' },
@@ -358,6 +360,17 @@ describe('changing an Exposure', () => {
     expect(v.classes.map(c => c.name)).toEqual(['nginx', 'traefik']);
     expect(v.choice.className).toBe('traefik');
     expect(v.problems).toEqual({});
+  });
+
+  it('leaves an Ingress without a class without one, unless the user picks one', () => {
+    const classless = { ...HAND_MADE_INGRESS, spec: { tls: HAND_MADE_INGRESS.spec.tls, rules: HAND_MADE_INGRESS.spec.rules } };
+    const x = exposureOf(classless);
+    const v = exposureView(changeForm(x), onK4all({ classes: null, changing: classless }));
+    expect(v.problems).toEqual({});
+    expect(v.choice.className).toBe('');
+    expect(patchOf(x, changeForm(x))).toEqual([]);
+    expect(patchOf(x, { ...changeForm(x), host: 's3.example.net' }).map(o => o.path)).not.toContain('/spec/ingressClassName');
+    expect(patchOf(x, { ...changeForm(x), className: 'traefik' })).toEqual([{ op: 'add', path: '/spec/ingressClassName', value: 'traefik' }]);
   });
 
   it('patches the class alone when only the class changes', () => {
