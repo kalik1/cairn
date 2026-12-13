@@ -50,14 +50,17 @@ export function withContext(lines: DiffLine[], context = 3): (DiffLine | { kind:
   return out;
 }
 
-/** Strips server-managed fields before showing or diffing an object. */
+/** Annotations the change preview never shows: kubectl's copy of the object. A patch leaves them as they are (updatePatch). */
+export const HIDDEN_ANNOTATIONS: readonly string[] = ['kubectl.kubernetes.io/last-applied-configuration'];
+
+/** Strips server-managed fields and hidden annotations before showing or diffing an object. */
 export function cleanForDiff(o: any): any {
   if (!o) return o;
   const c = JSON.parse(JSON.stringify(o));
   if (c.metadata) {
     for (const k of ['managedFields', 'resourceVersion', 'uid', 'creationTimestamp', 'generation', 'selfLink']) delete c.metadata[k];
     if (c.metadata.annotations) {
-      delete c.metadata.annotations['kubectl.kubernetes.io/last-applied-configuration'];
+      for (const k of HIDDEN_ANNOTATIONS) delete c.metadata.annotations[k];
       if (!Object.keys(c.metadata.annotations).length) delete c.metadata.annotations;
     }
   }
