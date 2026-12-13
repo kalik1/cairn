@@ -1077,13 +1077,24 @@ function namesChange(before: Obj, after: Obj): string {
   return [added.length && `gains ${words(added)}`, removed.length && `loses ${words(removed)}`].filter(Boolean).join(' and ');
 }
 
-/** The store's preview for the host virtual-host style lists: `was` before, `will` after (null: none). */
-function storeStep(store: Obj, was: string | null, will: string | null, ingresses: Obj[] | null, except: Obj | null): ExposureStep | null {
+/**
+ * The store's preview for the host virtual-host style lists: `was` before,
+ * `will` after (null: none). `ingress`: the Exposure's Ingress as it is and
+ * as it will be (null once removed), so the hosts RGW refuses afterwards
+ * count it as it will be.
+ */
+function storeStep(
+  store: Obj,
+  was: string | null,
+  will: string | null,
+  ingresses: Obj[] | null,
+  ingress: { before: Obj | null; after: Obj | null }
+): ExposureStep | null {
   if (was === will) return null;
   const after = dnsNamesUpdate(store, { add: will ?? undefined, remove: was ?? undefined });
   if (!after) return null;
-  // The Exposure being changed serves the new host once its own preview is applied.
-  const others = ingresses ? ingresses.filter(i => !except || !same(i, except)) : null;
+  const { before: old, after: now } = ingress;
+  const others = [...(ingresses ?? []).filter(i => !(old && same(i, old)) && !(now && same(i, now))), ...(now ? [now] : [])];
   return { target: 'store', op: 'update', before: store, after, consequences: dnsNamesConsequences(store, after, others) };
 }
 
@@ -1117,9 +1128,16 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
     st.consequences.push(`The Ingress's preview follows: ${ingressText}. The rule for ${wildcard(host)} exists only while RGW lists ${host}, so the store goes first.`);
     ingress.consequences.push(`Since the previous preview the hosting.dnsNames of ${n} lists ${host}, so RGW takes the bucket from the host in http://<bucket>.${host}.`);
   } else {
+    // Other names keep the list set without the Exposure's own host: RGW refuses it once both previews are applied.
+    const final = dnsNamesOf(st.after as Obj);
+    const lost = servedHost(ingress.after);
     ingress.consequences.push(
       `The store's preview follows: ${change}. That restarts the gateways of ${n}, and RGW refuses hosts not listed afterwards${
-        dnsNamesOf(st.after as Obj).length ? '' : ' (with none listed, it accepts any host)'
+        !final.length
+          ? ' (with none listed, it accepts any host)'
+          : lost && !final.includes(lost)
+          ? `, ${lost} among them: the other names keep the list set, so the Exposure stops answering until ${lost} is listed again`
+          : ''
       }.`
     );
     if (refused) st.warning = `The Ingress ${name} serves ${served} since the previous preview: RGW refuses ${served} until this change lists it.`;
@@ -1130,7 +1148,9 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
     `Applied: ${storeFirst ? change : ingressText}.`,
     `Not applied: ${storeFirst ? ingressText : change}.`,
     refused
-      ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish.`
+      ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish${
+          ingress.after && readVirtualHost(ingress.after) ? `: Change the Exposure ${name} again, with no edit, and only the store's preview follows` : ''
+        }.`
       : served && `${n} keeps answering on ${served}.`,
     storeFirst
       ? `${ingress.op === 'create' ? `Expose ${n}` : `Change the Exposure ${name}`} again to finish: the names are listed already, so only the Ingress's preview follows.`
@@ -1155,7 +1175,7 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
  */
 export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const ingress: ExposureStep = { target: 'ingress', op: 'create', after: exposureIngress(store, choice), consequences: exposeConsequences(store, choice) };
-  return inRow(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, null) : null, true);
+  return inRow(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, { before: null, after: ingress.after ?? null }) : null, true);
 }
 
 /**
@@ -1165,9 +1185,12 @@ export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] 
  */
 export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const after = exposureUpdate(x, choice);
-  const was = x.virtualHost ? x.host : null;
+  let was = x.virtualHost ? x.host : null;
   const will = choice.virtualHost ?? x.virtualHost ? choice.host || x.host : null;
-  const st = storeStep(store, was, will, ingresses, x.ingress);
+  // The option stays on but a set list lacks its host (a host change whose store preview was not applied): Change lists it.
+  const listed = dnsNamesOf(store);
+  if (was && was === will && listed.length && !listed.includes(was)) was = null;
+  const st = storeStep(store, was, will, ingresses, { before: x.ingress, after });
   if (!updatePatch(x.ingress, after).length) return { steps: st ? [st] : [], stopped: null };
   const ingress: ExposureStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(store, x, choice) };
   return inRow(store, ingress, st, !!will && !was);
@@ -1176,7 +1199,7 @@ export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingr
 /** The previews of Remove: the Ingress; with virtual-host style, then the store's accepted host names lose its host. */
 export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposurePlan {
   const ingress: ExposureStep = { target: 'ingress', op: 'delete', before: x.ingress, consequences: removeConsequences(store, x) };
-  return inRow(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, x.ingress) : null, false);
+  return inRow(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, { before: x.ingress, after: null }) : null, false);
 }
 
 /** Said on the virtual-host option: a wildcard certificate covers one label. */

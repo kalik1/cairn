@@ -12,7 +12,7 @@ import Box from '@mui/material/Box';
 import React from 'react';
 import { ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
-import { useCan } from '../../api/permissions';
+import { rookAttrs, useCan } from '../../api/permissions';
 import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, staleHost, storeExposures } from '../../model/exposure';
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
@@ -44,6 +44,8 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const canCreate = useCan(ingressAttrs('create', ns));
   const canPatch = useCan(ingressAttrs('patch', ns));
   const canDelete = useCan(ingressAttrs('delete', ns));
+  // Remove of an Exposure with virtual-host style also changes the store's accepted host names.
+  const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
   const list = kube.ingresses;
   const exposures = list.loaded && !list.forbidden ? storeExposures(store, list.items) : [];
   // cert-manager's Certificates, read only while an Exposure has an issuer.
@@ -63,7 +65,12 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           ingresses={list.items}
           certificates={certificates}
           changeReason={why(canPatch, 'changing')}
-          removeReason={why(canDelete, 'deleting')}
+          removeReason={
+            why(canDelete, 'deleting') ??
+            (x.virtualHost && !canPatchStore
+              ? `Your role does not allow changing object stores in ${ns}: removing an Exposure with virtual-host style also changes the store's accepted host names, which takes cairn-editor`
+              : null)
+          }
         />
       ))}
       {!exposures.some(x => x.kind === 'cairn') && (

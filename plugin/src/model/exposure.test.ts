@@ -1312,3 +1312,51 @@ describe('bucket names with dots in virtual-host style with TLS', () => {
     expect(bucketNameNote(null, [VHOST_TLS])).toBeNull();
   });
 });
+
+describe('virtual-host style off while the store lists names of its own', () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  const [vhost] = storeExposures(STORE, [VHOST_INGRESS]);
+  const choice = exposureView({ ...changeForm(vhost), virtualHost: false }, onK4all({ changing: VHOST_INGRESS })).choice;
+
+  it("says RGW then refuses the Exposure's own host: the list stays set with the user's entry", () => {
+    const p = changePlan(VHOST_STORE, vhost, choice, [VHOST_INGRESS]);
+    expect(p.steps[1].consequences.join('\n')).toMatch(/refuses the host of s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\)/);
+    expect(p.steps[0].consequences.join('\n')).toMatch(new RegExp(`${HOST.replace(/\./g, '\\.')} among them`));
+  });
+
+  it('says nothing of the kind once only the names of Cairn were listed', () => {
+    const onlyCairn = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: VHOST_NAMES } } };
+    const p = changePlan(onlyCairn, vhost, choice, [VHOST_INGRESS]);
+    expect(p.steps.map(s => s.consequences.join('\n')).join('\n')).not.toMatch(/among them|refuses the host of/);
+  });
+});
+
+describe('Change lists the host of virtual-host style when a set list lacks it', () => {
+  /* After a host change whose store preview was not applied: the Ingress serves s3.example.net, the store still lists the old host. */
+  const moved = { ...VHOST_INGRESS, spec: { ...VHOST_INGRESS.spec, rules: VHOST_INGRESS.spec.rules.map((r: any) => ({ ...r, host: r.host.replace('s3-test-store.192.0.2.10.nip.io', 's3.example.net') })) } };
+  const [x] = storeExposures(STORE, [moved]);
+  const choice = exposureView(changeForm(x), onK4all({ changing: moved })).choice;
+
+  it('with no edit: the store preview alone lists it', () => {
+    const p = changePlan(VHOST_STORE, x, choice, [moved]);
+    expect(p.steps.map(s => `${s.target} ${s.op}`)).toEqual(['store update']);
+    expect(p.steps[0].after?.spec.hosting.dnsNames).toEqual([...VHOST_STORE.spec.hosting.dnsNames, 's3.example.net']);
+  });
+
+  it('leaves a list that is not set alone: only turning the option on sets it', () => {
+    expect(changePlan(STORE, x, choice, [moved]).steps).toEqual([]);
+  });
+});
+
+describe('a host change together with turning virtual-host style off, when the store preview is not applied', () => {
+  it('says RGW refuses the new host, without promising that Change lists it', () => {
+    const [vhost] = storeExposures(STORE, [VHOST_INGRESS]);
+    const choice = exposureView({ ...changeForm(vhost), virtualHost: false, host: 's3.example.net' }, onK4all({ changing: VHOST_INGRESS })).choice;
+    const p = changePlan(VHOST_STORE, vhost, choice, []);
+    expect(p.steps.map(s => s.target)).toEqual(['ingress', 'store']);
+    expect(p.stopped?.title).toMatch(/RGW refuses s3\.example\.net/);
+    expect(p.stopped?.lines.join('\n')).not.toMatch(/Change the Exposure .* again/);
+    const on = changePlan(VHOST_STORE, vhost, exposureView({ ...changeForm(vhost), host: 's3.example.net' }, onK4all({ changing: VHOST_INGRESS })).choice, []);
+    expect(on.stopped?.lines.join('\n')).toMatch(/Change the Exposure s3-test-store again, with no edit/);
+  });
+});
