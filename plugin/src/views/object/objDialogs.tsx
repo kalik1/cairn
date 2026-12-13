@@ -6,10 +6,10 @@
 
 import Box from '@mui/material/Box';
 import React from 'react';
-import { changeExposure, createStoreWithExposure, exposeStore, ingressAttrs, useExposureContext } from '../../api/exposureOps';
+import { changeExposure, createStoreWithExposure, exposeStore, ingressAttrs, storePatchAttrs, storePatchDenied, useExposureContext } from '../../api/exposureOps';
 import { readItems, useKube } from '../../api/kube';
 import { createBucketClass, createClaim, createUser } from '../../api/objectOps';
-import { rookAttrs, useCan } from '../../api/permissions';
+import { useCan } from '../../api/permissions';
 import {
   bucketNameNote,
   changeForm,
@@ -23,7 +23,6 @@ import {
   bucketClaimObj,
   bucketClassObj,
   bucketNameProblem,
-  classStore,
   DEFAULT_STORE_FORM,
   isBucketClass,
   nameProblem,
@@ -33,6 +32,7 @@ import {
   storeClasses,
   StoreForm,
   storeFormProblems,
+  storeOfClass,
   storeUsersOf,
   USER_CAPS,
   UserForm,
@@ -171,12 +171,10 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
   const [error, setError] = React.useState<string | null>(null);
   const view = exposureView(form, ctx);
   // Virtual-host style changes the store's accepted host names: that takes patch on the store.
-  const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
-  const storeDenied = canPatchStore
-    ? null
-    : `Your role does not allow changing object stores in ${ns}: virtual-host style changes the store's accepted host names, which takes cairn-editor`;
+  const canPatchStore = useCan(storePatchAttrs(ns));
+  const storeDenied = canPatchStore ? null : storePatchDenied(ns, "virtual-host style changes the store's accepted host names");
   // For the hosts RGW refuses afterwards, named in the store's preview.
-  const ingresses = kube.ingresses.loaded && !kube.ingresses.forbidden && !kube.ingresses.error ? kube.ingresses.items : null;
+  const ingresses = readItems(kube.ingresses);
   const submit = async () => {
     setTried(true);
     setError(null);
@@ -349,11 +347,7 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
   if (f.maxSize && !/^\d+(\.\d+)?[KMGTP]i?$/.test(f.maxSize)) p.maxSize = 'Like 2G or 500M.';
   const shown = tried ? p : f.name ? { name: p.name } : {};
   // The store of the chosen bucket StorageClass serves buckets virtual-host style with TLS: names with dots fail there.
-  const chosen = classStore(kube.storageClasses.items.find(s => s.metadata.name === f.storageClass) ?? { metadata: { name: '' } });
-  const dots = bucketNameNote(
-    kube.objectStores.items.find(s => chosen && s.metadata.name === chosen.name && s.metadata.namespace === (chosen.namespace || kube.ns)),
-    kube.ingresses.items
-  );
+  const dots = bucketNameNote(storeOfClass(kube.storageClasses.items.find(s => s.metadata.name === f.storageClass), kube.objectStores.items, kube.ns), readItems(kube.ingresses) ?? []);
   const submit = async () => {
     setTried(true);
     if (Object.keys(p).length) return;

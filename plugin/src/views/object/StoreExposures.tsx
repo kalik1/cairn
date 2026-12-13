@@ -12,9 +12,9 @@ import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
 import { errorText } from '../../api/client';
-import { addAcceptedHost, ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
+import { addAcceptedHost, ingressAttrs, removeExposure, storePatchAttrs, storePatchDenied, useCertificates, useK4allIngress } from '../../api/exposureOps';
 import { readItems, useKube } from '../../api/kube';
-import { rookAttrs, useCan } from '../../api/permissions';
+import { useCan } from '../../api/permissions';
 import {
   certificateState,
   CertList,
@@ -30,17 +30,9 @@ import {
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
 import { Mark } from '../../ui/Mark';
-import { STATE } from '../../ui/tokens';
+import { bandButton, STATE } from '../../ui/tokens';
 import { useTokens } from '../../ui/useTokens';
 import { openChangeExposure, openExpose } from './objDialogs';
-
-/** On the dark band: light text in both themes, readable when disabled. */
-const BAND_ACTION = {
-  color: '#E8EEF1',
-  borderColor: 'rgba(232,238,241,0.35)',
-  '&:hover': { borderColor: '#E8EEF1', background: 'rgba(255,255,255,0.06)' },
-  '&.Mui-disabled': { color: 'rgba(232,238,241,0.4)', borderColor: 'rgba(232,238,241,0.15)' },
-};
 
 const KIND_TEXT: Record<ExposureKind, string> = {
   cairn: "Cairn's Exposure",
@@ -58,7 +50,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const canPatch = useCan(ingressAttrs('patch', ns));
   const canDelete = useCan(ingressAttrs('delete', ns));
   // Add, and Remove of an Exposure with virtual-host style, change the store's accepted host names.
-  const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
+  const canPatchStore = useCan(storePatchAttrs(ns));
   const list = kube.ingresses;
   const items = readItems(list);
   const exposures = items ? storeExposures(store, items) : [];
@@ -77,11 +69,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const owned = ownedIngress(store, items);
   const why = (ok: boolean, verb: string) =>
     deleting ? 'Rook is deleting it' : ok ? null : `Your role does not allow ${verb} Ingresses in ${ns}: it takes cairn-admin there`;
-  const addReason = deleting
-    ? 'Rook is deleting it'
-    : canPatchStore
-    ? null
-    : `Your role does not allow changing object stores in ${ns}: adding a host to the store's accepted host names takes cairn-editor`;
+  const addReason = deleting ? 'Rook is deleting it' : canPatchStore ? null : storePatchDenied(ns, "adding a host to the store's accepted host names");
   return (
     <Box sx={{ display: 'grid', gap: 1.5 }}>
       {exposures.map(x => (
@@ -98,7 +86,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           removeReason={
             why(canDelete, 'deleting') ??
             (x.virtualHost && !canPatchStore
-              ? `Your role does not allow changing object stores in ${ns}: removing an Exposure with virtual-host style also changes the store's accepted host names, which takes cairn-editor`
+              ? storePatchDenied(ns, "removing an Exposure with virtual-host style also changes the store's accepted host names")
               : null)
           }
         />
@@ -108,7 +96,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           <Box component="span" sx={{ color: t.basaltMuted }}>
             Cairn has not exposed it
           </Box>
-          <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={why(canCreate, 'creating') ?? exposeBlocker(store, items)} sx={BAND_ACTION}>
+          <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={why(canCreate, 'creating') ?? exposeBlocker(store, items)} sx={bandButton(t)}>
             Expose
           </Action>
         </Box>
@@ -147,6 +135,7 @@ function ExposureRow({
   onStoreChanged: () => void;
 }) {
   const t = useTokens();
+  const action = bandButton(t);
   const editable = x.kind !== 'shared';
   const stale = staleHost(x, store.metadata.name, k4all);
   const refused = refusedHostWarning(store, x);
@@ -163,10 +152,10 @@ function ExposureRow({
         </span>
         {editable && (
           <>
-            <Action icon="mdi:pencil-outline" onClick={() => openChangeExposure(store, x)} reason={changeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:pencil-outline" onClick={() => openChangeExposure(store, x)} reason={changeReason} sx={action}>
               Change
             </Action>
-            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses, { onStoreChanged })} reason={removeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses, { onStoreChanged })} reason={removeReason} sx={action}>
               Remove
             </Action>
           </>
@@ -180,7 +169,7 @@ function ExposureRow({
             {stale.text}
           </Box>
           {editable && (
-            <Action icon="mdi:swap-horizontal" onClick={() => openChangeExposure(store, x, stale.host)} reason={changeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:swap-horizontal" onClick={() => openChangeExposure(store, x, stale.host)} reason={changeReason} sx={action}>
               Update host
             </Action>
           )}
@@ -192,7 +181,7 @@ function ExposureRow({
           <Box component="span" sx={{ flex: '1 1 16rem', minWidth: 0 }}>
             {refused}
           </Box>
-          <Action icon="mdi:plus" onClick={() => addAcceptedHost(store, x, ingresses, { onStoreChanged })} reason={addReason} sx={BAND_ACTION}>
+          <Action icon="mdi:plus" onClick={() => addAcceptedHost(store, x, ingresses, { onStoreChanged })} reason={addReason} sx={action}>
             Add
           </Action>
         </Box>
@@ -211,13 +200,13 @@ function CertificateLine({ x, certificates }: { x: Exposure; certificates: CertL
     <Box sx={{ display: 'flex', gap: 0.75, alignItems: 'baseline', flexWrap: 'wrap', fontSize: 12.5, color: t.basaltMuted }}>
       <span>{from}</span>
       {c?.state === 'ready' && (
-        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, color: '#E8EEF1' }}>
+        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, color: t.basaltText }}>
           <Mark tone="ok" size={8} />
           ready{c.notAfter ? `, valid until ${c.notAfter.slice(0, 10)}` : ''}
         </Box>
       )}
       {c?.state === 'waiting' && (
-        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'baseline', gap: 0.75, color: c.failed ? STATE.warn : '#E8EEF1', minWidth: 0 }}>
+        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'baseline', gap: 0.75, color: c.failed ? STATE.warn : t.basaltText, minWidth: 0 }}>
           <Mark tone={c.failed ? 'warn' : 'move'} size={8} />
           <span>waiting: {c.reason}</span>
         </Box>

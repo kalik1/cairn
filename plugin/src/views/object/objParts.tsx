@@ -10,7 +10,7 @@ import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
 import { out, outError, useCeph, useCephQuery } from '../../api/ceph';
-import { useKube } from '../../api/kube';
+import { readItems, useKube } from '../../api/kube';
 import { OBJECT_KEY, readCredentials, storeQueries, USER_INFO_LIMIT, userInfoQueries } from '../../api/objectOps';
 import { useCanState } from '../../api/permissions';
 import { StoreEndpoints, storeEndpoints } from '../../model/exposure';
@@ -71,8 +71,7 @@ export function useStoreLive(store: Obj | undefined, withUsers = true): StoreLiv
  * cannot be read the Exposed endpoints are unknown (null).
  */
 export function useStoreEndpoints(store: Obj): StoreEndpoints {
-  const ingresses = useKube().ingresses;
-  const readable = ingresses.loaded && !ingresses.error ? ingresses.items : null;
+  const readable = readItems(useKube().ingresses);
   return React.useMemo(() => storeEndpoints(store, readable), [store, readable]);
 }
 

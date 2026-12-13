@@ -39,51 +39,35 @@ import { Obj } from '../model/types';
 import { ChangeOptions, previewChange } from '../ui/ChangeDialog';
 import { confirm } from '../ui/dialogs';
 import { pathOf } from './apply';
-import { currentCluster, kget, kreq } from './client';
+import { kget } from './client';
+import { useApiGroupServed } from './discovery';
 import { useK4all } from './k4all';
 import { GetState, useKGet } from './k8sOps';
-import { useAllIngresses, useKube } from './kube';
+import { readItems, useAllIngresses, useKube } from './kube';
 import { createStore } from './objectOps';
-import { Attrs, useCanState } from './permissions';
+import { Attrs, rookAttrs, useCanState } from './permissions';
 
 /** An access review on Ingresses; without a namespace, cluster-wide. */
 export const ingressAttrs = (verb: string, namespace?: string): Attrs => ({ verb, group: 'networking.k8s.io', resource: 'ingresses', namespace });
 
+/** An access review on changing the store's accepted host names (hosting.dnsNames): patch on CephObjectStores in its namespace. */
+export const storePatchAttrs = (namespace: string): Attrs => rookAttrs('patch', 'cephobjectstores', namespace);
+
+/** Why the role may not change the store's accepted host names, which `what` does ("virtual-host style changes them"). */
+export const storePatchDenied = (namespace: string, what: string): string =>
+  `Your role does not allow changing object stores in ${namespace}: ${what}, which takes cairn-editor`;
+
 /* ------------------------------------------------------- cert-manager */
 
-const CERT_MANAGER = '/apis/cert-manager.io';
-const served = new Map<string, boolean>();
+const CERT_MANAGER_GROUP = 'cert-manager.io';
+const CERT_MANAGER = `/apis/${CERT_MANAGER_GROUP}`;
 
 /**
  * Whether cert-manager runs the current cluster: discovery serves its API
- * group (200) or not (404). Only those answers are kept for the session;
- * any other (403, a timeout) is unknown (null), asked again next time.
+ * group (200) or not (404); null until it answers, and for any other
+ * answer (a 403, a timeout), which is asked again next time.
  */
-async function certManagerServed(): Promise<boolean | null> {
-  const cluster = currentCluster();
-  const known = served.get(cluster);
-  if (known !== undefined) return known;
-  const on = await kreq(CERT_MANAGER).then(
-    () => true,
-    (e: any) => (e?.status === 404 ? false : null)
-  );
-  if (on !== null) served.set(cluster, on);
-  return on;
-}
-
-/** Whether the cert-manager.io group is served; null until discovery answers, or when it cannot tell. */
-function useCertManagerServed(): boolean | null {
-  const [on, setOn] = React.useState<boolean | null>(null);
-  const cluster = currentCluster();
-  React.useEffect(() => {
-    let alive = true;
-    certManagerServed().then(v => alive && setOn(v));
-    return () => {
-      alive = false;
-    };
-  }, [cluster]);
-  return on;
-}
+const useCertManagerServed = (): boolean | null => useApiGroupServed(CERT_MANAGER_GROUP);
 
 /** A polled cert-manager list as the model takes it. */
 function certList(on: boolean | null, s: GetState): CertList {
@@ -114,6 +98,22 @@ export function useCertificates(namespace: string, enabled: boolean): CertList {
 /* -------------------------------------------------------- the context */
 
 /**
+ * Every Ingress of the cluster, and k4all's ingress address and class read
+ * from them (Headlamp's Ingress lives in another namespace): the one source
+ * of both. Listed only for a user allowed to list Ingresses cluster-wide
+ * (else `all` is null, as until read): with `always`, on any cluster (the
+ * duplicate-host check); without, only on k4all (the stale host).
+ */
+function useClusterIngresses(always: boolean): { all: Obj[] | null; k4all: K4allIngress } {
+  const k4all = useK4all();
+  const on = useCanState(ingressAttrs('list')) === true && (always || k4all);
+  const list = useAllIngresses(on);
+  const all = on ? readItems(list) : null;
+  const ingress = React.useMemo(() => k4allIngress({ k4all, ingresses: all ?? [] }), [k4all, all]);
+  return React.useMemo(() => ({ all, k4all: ingress }), [all, ingress]);
+}
+
+/**
  * What the Expose fields know about the cluster: its IngressClasses, k4all's
  * ingress address and class, every Ingress for the duplicate-host check,
  * and cert-manager's issuers for the TLS choice. The cluster-wide list runs
@@ -122,32 +122,18 @@ export function useCertificates(namespace: string, enabled: boolean): CertList {
  */
 export function useExposureContext(store: { name: string; namespace: string }): ExposureContext {
   const kube = useKube();
-  const k4all = useK4all();
-  const listAll = useCanState(ingressAttrs('list')) === true;
-  const all = useAllIngresses(listAll);
-  const allIngresses = listAll && all.loaded && !all.error ? all.items : null;
+  const { all: allIngresses, k4all } = useClusterIngresses(true);
   const ic = kube.ingressClasses;
   const classes = ic.forbidden ? null : !ic.loaded ? 'loading' : ic.error ? 'failed' : ic.items;
-  const k4allIng = React.useMemo(() => k4allIngress({ k4all, ingresses: allIngresses ?? [] }), [k4all, allIngresses]);
   const { clusterIssuers, issuers } = useIssuers(store.namespace);
   return React.useMemo(
-    () => ({ store: { name: store.name, namespace: store.namespace }, classes, k4all: k4allIng, allIngresses, clusterIssuers, issuers }),
-    [store.name, store.namespace, classes, k4allIng, allIngresses, clusterIssuers, issuers]
+    () => ({ store: { name: store.name, namespace: store.namespace }, classes, k4all, allIngresses, clusterIssuers, issuers }),
+    [store.name, store.namespace, classes, k4all, allIngresses, clusterIssuers, issuers]
   );
 }
 
-/**
- * k4all's ingress address and class, for the stale-host check on the store
- * page. Lists every Ingress (Headlamp's lives in another namespace) only
- * on k4all and for a user allowed to.
- */
-export function useK4allIngress(): K4allIngress {
-  const k4all = useK4all();
-  const listAll = useCanState(ingressAttrs('list')) === true;
-  const all = useAllIngresses(k4all && listAll);
-  const items = k4all && listAll && all.loaded && !all.error ? all.items : null;
-  return React.useMemo(() => k4allIngress({ k4all, ingresses: items ?? [] }), [k4all, items]);
-}
+/** k4all's ingress address and class, for the stale-host check on the store page: every Ingress is listed only on k4all. */
+export const useK4allIngress = (): K4allIngress => useClusterIngresses(false).k4all;
 
 /** The listed Ingress with its apiVersion and kind, which the API path needs (a list answer may omit them per item). */
 const asIngress = (ing: Obj): Obj => ({ ...ing, apiVersion: ing.apiVersion ?? 'networking.k8s.io/v1', kind: ing.kind ?? 'Ingress' });
@@ -170,8 +156,8 @@ async function storeNow(store: Obj, needed: boolean): Promise<Obj> {
  * runs once it is applied: the store list is polled, so the page reads it
  * again rather than show the old names (and warn on a host they now list).
  */
-function storePreview(step: ExposureStep, onDone?: () => void): ChangeOptions {
-  const st = step.before as Obj;
+function storePreview(step: Extract<ExposureStep, { target: 'store' }>, onDone?: () => void): ChangeOptions {
+  const st = step.before;
   return {
     title: `Change the accepted host names of ${st.metadata.name}`,
     op: 'update',

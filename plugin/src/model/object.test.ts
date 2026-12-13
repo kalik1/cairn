@@ -20,6 +20,7 @@ import {
   storeDeleteBlockers,
   storeFormProblems,
   storeInfo,
+  storeOfClass,
   storePools,
   storeUsersOf,
   userFormProblems,
@@ -232,6 +233,19 @@ describe('claims and classes', () => {
     expect(claims).toHaveLength(1);
     expect(claimForBucket('test-bucket-6f1c', claims)?.name).toBe('test-bucket');
     expect(claimForBucket('nope', claims)).toBeUndefined();
+  });
+
+  it('finds the store a bucket StorageClass points at, for the claim form', () => {
+    const other: Obj = { ...STORE, metadata: { ...STORE.metadata, name: 'other' } };
+    const elsewhere: Obj = { ...STORE, metadata: { ...STORE.metadata, namespace: 'rook-ceph-2' } };
+    expect(storeOfClass(sc, [other, elsewhere, STORE], 'rook-ceph-2')).toBe(STORE);
+    expect(storeOfClass(sc, [other, elsewhere], 'rook-ceph')).toBeUndefined();
+    expect(storeOfClass(undefined, [STORE], 'rook-ceph')).toBeUndefined();
+    expect(storeOfClass({ metadata: { name: 'ceph-rbd' }, provisioner: 'rook-ceph.rbd.csi.ceph.com' }, [STORE], 'rook-ceph')).toBeUndefined();
+    // A class that names no namespace points at the store of the Rook namespace shown.
+    const noNs = { ...sc, parameters: { objectStoreName: 'test-store' } };
+    expect(storeOfClass(noNs, [elsewhere, STORE], 'rook-ceph')).toBe(STORE);
+    expect(storeOfClass(noNs, [elsewhere, STORE], 'rook-ceph-2')).toBe(elsewhere);
   });
 
   it('says what blocks deleting a store', () => {

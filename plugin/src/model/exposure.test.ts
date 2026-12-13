@@ -863,7 +863,7 @@ describe('what Expose means, for the change preview', () => {
 describe('what Change and Remove mean, for the change preview', () => {
   const [cairn, handMade] = storeExposures(STORE, [CAIRN_INGRESS, HAND_MADE_INGRESS]);
   const changed = (x: Exposure, f: Partial<ExposureForm>) =>
-    changeConsequences(STORE, x, exposureView({ ...changeForm(x), ...f }, offK4all({ classes: K4ALL_CLASSES, changing: x.ingress })).choice).join('\n');
+    changeConsequences(x, exposureView({ ...changeForm(x), ...f }, offK4all({ classes: K4ALL_CLASSES, changing: x.ingress })).choice).join('\n');
 
   it('says which Exposed endpoints a host change gives and takes away', () => {
     const lines = changed(cairn, { host: 's3.example.org' });

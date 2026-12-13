@@ -149,15 +149,20 @@ const tlsSecretName = (ingressName: string) => `${ingressName}-tls`;
 /** The wildcard host that serves buckets as `<bucket>.<host>` (virtual-host style). */
 const wildcard = (host: string) => `*.${host}`;
 
-/** The hosts the TLS section names for the choice: the one place that says which. */
-const tlsHosts = (choice: ExposureChoice): string[] => (choice.virtualHost ? [choice.host, wildcard(choice.host)] : [choice.host]);
+/** The hosts of the choice: the host, and `*.<host>` with virtual-host style. The Ingress's rules and its TLS entry name the same ones. */
+const choiceHosts = (choice: ExposureChoice): string[] => (choice.virtualHost ? [choice.host, wildcard(choice.host)] : [choice.host]);
+
+/** The hosts an Ingress serves (its rule hosts), wildcards included. */
+const ruleHosts = (ing: Obj): string[] => ((ing.spec?.rules ?? []) as any[]).map(r => String(r?.host ?? '')).filter(Boolean);
+
+/** The Ingress's host, its first that is not a wildcard: none before it is created or once it is deleted. */
+const servedHost = (ing: Obj | undefined): string | null => (ing ? ruleHosts(ing).find(h => !h.includes('*')) ?? null : null);
+
+/** Virtual-host style among these rule hosts: a rule for `*.<host>` next to the host's. */
+const hasWildcardRule = (hosts: string[], host: string): boolean => !!host && hosts.includes(wildcard(host));
 
 /** An Ingress made for virtual-host style: its first host has a rule for `*.<host>` too. */
-function readVirtualHost(ing: Obj): boolean {
-  const hosts = ((ing.spec?.rules ?? []) as any[]).map(r => String(r?.host ?? ''));
-  const host = hosts.find(h => h && !h.includes('*'));
-  return !!host && hosts.includes(wildcard(host));
-}
+const readVirtualHost = (ing: Obj): boolean => hasWildcardRule(ruleHosts(ing), servedHost(ing) ?? '');
 
 /** The issuer cert-manager's annotation names on the Ingress, or null. */
 function issuerOf(ing: Obj): IssuerRef | null {
@@ -243,7 +248,7 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
       className: String(ingress.spec?.ingressClassName ?? ''),
       endpoints: [...endpoints],
       tls: readTls(ingress, host),
-      virtualHost: !!host && mine.some(r => r.host === wildcard(host)),
+      virtualHost: hasWildcardRule(mine.map(r => r.host), host),
     });
   }
   return out.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.ingress.metadata.name.localeCompare(b.ingress.metadata.name));
@@ -712,8 +717,8 @@ export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
     },
     spec: {
       ingressClassName: choice.className,
-      ...(choice.tls?.mode === 'issuer' ? { tls: [{ hosts: tlsHosts(choice), secretName: tlsSecretName(exposureName(name)) }] } : {}),
-      rules: [choice.host, ...(choice.virtualHost ? [wildcard(choice.host)] : [])].map(host => ({
+      ...(choice.tls?.mode === 'issuer' ? { tls: [{ hosts: choiceHosts(choice), secretName: tlsSecretName(exposureName(name)) }] } : {}),
+      rules: choiceHosts(choice).map(host => ({
         host,
         http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: rgwServiceName(name), port: { name: 'http' } } } }] },
       })),
@@ -749,6 +754,28 @@ export function changeForm(x: Exposure, host?: string): ExposureForm {
   };
 }
 
+/** On the Ingress `after`: the keys `drop` removed from its annotations, then `set` merged over them; with none left, the map goes. */
+function mergeAnnotations(after: Obj, drop: string[], set: Record<string, string>): void {
+  const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
+  for (const k of drop) delete annotations[k];
+  Object.assign(annotations, set);
+  if (Object.keys(annotations).length) after.metadata.annotations = annotations;
+  else delete after.metadata.annotations;
+}
+
+/** `hosts` taken out of every TLS entry of the Ingress `after`: an entry left with none goes, and the section with its last entry. */
+function dropTlsHosts(after: Obj, hosts: string[]): void {
+  const spec = after.spec ?? {};
+  if (!spec.tls) return;
+  spec.tls = (spec.tls as any[]).flatMap(t => {
+    const names: string[] = t?.hosts ?? [];
+    if (!names.some(h => hosts.includes(h))) return [t];
+    const left = names.filter(h => !hosts.includes(h));
+    return left.length ? [{ ...t, hosts: left }] : [];
+  });
+  if (!spec.tls.length) delete spec.tls;
+}
+
 /**
  * The Ingress `after` with the TLS choice for `host`: the issuer annotation
  * swapped; for an issuer, a TLS section naming the host unless one does
@@ -756,23 +783,10 @@ export function changeForm(x: Exposure, host?: string): ExposureForm {
  * taken out of the TLS section (entries of other hosts stay).
  */
 function setTls(after: Obj, tls: Tls, host: string, choice: ExposureChoice): void {
-  const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
-  for (const k of TLS_ANNOTATIONS) delete annotations[k];
-  Object.assign(annotations, issuerAnnotations(tls));
-  if (Object.keys(annotations).length) after.metadata.annotations = annotations;
-  else delete after.metadata.annotations;
+  mergeAnnotations(after, TLS_ANNOTATIONS, issuerAnnotations(tls));
   const spec = (after.spec ??= {});
-  if (tls.mode === 'issuer' && !tlsEntry(after, host)) spec.tls = [...(spec.tls ?? []), { hosts: tlsHosts(choice), secretName: tlsSecretName(after.metadata.name) }];
-  if (tls.mode === 'controller' && spec.tls) {
-    const drop = new Set([host, `*.${host}`]);
-    spec.tls = (spec.tls as any[]).flatMap(t => {
-      const hosts: string[] = t?.hosts ?? [];
-      if (!hosts.some(h => drop.has(h))) return [t];
-      const left = hosts.filter(h => !drop.has(h));
-      return left.length ? [{ ...t, hosts: left }] : [];
-    });
-    if (!spec.tls.length) delete spec.tls;
-  }
+  if (tls.mode === 'issuer' && !tlsEntry(after, host)) spec.tls = [...(spec.tls ?? []), { hosts: choiceHosts(choice), secretName: tlsSecretName(after.metadata.name) }];
+  if (tls.mode === 'controller') dropTlsHosts(after, [host, wildcard(host)]);
 }
 
 /**
@@ -799,20 +813,9 @@ function setWildcardRule(after: Obj, host: string, on: boolean): void {
  * every entry.
  */
 function setWildcardTls(after: Obj, host: string, on: boolean, issuer: boolean): void {
-  const spec = after.spec ?? {};
-  if (!spec.tls) return;
-  if (on) {
-    const entry = issuer ? tlsEntry(after, host) : undefined;
-    if (entry && !(entry.hosts ?? []).includes(wildcard(host))) entry.hosts = [...(entry.hosts ?? []), wildcard(host)];
-    return;
-  }
-  spec.tls = (spec.tls as any[]).flatMap(t => {
-    const hosts: string[] = t?.hosts ?? [];
-    if (!hosts.includes(wildcard(host))) return [t];
-    const left = hosts.filter(h => h !== wildcard(host));
-    return left.length ? [{ ...t, hosts: left }] : [];
-  });
-  if (!spec.tls.length) delete spec.tls;
+  if (!on) return dropTlsHosts(after, [wildcard(host)]);
+  const entry = issuer ? tlsEntry(after, host) : undefined;
+  if (entry && !(entry.hosts ?? []).includes(wildcard(host))) entry.hosts = [...(entry.hosts ?? []), wildcard(host)];
 }
 
 /**
@@ -836,11 +839,11 @@ export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
     for (const r of spec.rules ?? []) {
       const h = String(r?.host ?? '');
       if (h === from) r.host = to;
-      else if (from && h === `*.${from}`) r.host = `*.${to}`;
+      else if (from && h === wildcard(from)) r.host = wildcard(to);
     }
     if (from)
       for (const t of spec.tls ?? [])
-        if (Array.isArray(t?.hosts)) t.hosts = t.hosts.map((h: string) => (h === from ? to : h === `*.${from}` ? `*.${to}` : h));
+        if (Array.isArray(t?.hosts)) t.hosts = t.hosts.map((h: string) => (h === from ? to : h === wildcard(from) ? wildcard(to) : h));
   }
   const host = to || from;
   const virtualHost = choice.virtualHost ?? x.virtualHost;
@@ -849,13 +852,9 @@ export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
   if (vhChanged) setWildcardRule(after, host, virtualHost);
   if (choice.tls && tlsChanged) setTls(after, choice.tls, host, { ...choice, host, virtualHost });
   if (vhChanged || tlsChanged) setWildcardTls(after, host, virtualHost, (choice.tls ?? x.tls).mode === 'issuer');
-  if (choice.annotations) {
-    const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
-    for (const k of Object.keys(listedAnnotations(x.ingress))) if (!(k in choice.annotations)) delete annotations[k];
-    Object.assign(annotations, choice.annotations);
-    if (Object.keys(annotations).length) after.metadata.annotations = annotations;
-    else delete after.metadata.annotations;
-  }
+  // A row the user removed goes; the listed rows go on top.
+  const listed = choice.annotations;
+  if (listed) mergeAnnotations(after, Object.keys(listedAnnotations(x.ingress)).filter(k => !(k in listed)), listed);
   return after;
 }
 
@@ -887,7 +886,7 @@ function issuedLine(ing: Obj, host: string, issuer: IssuerRef, before: Tls | nul
 }
 
 /** What Change means, one line each, for the change preview. Read from the Ingress Change produces, so a listed annotation that wins is told as it is. */
-export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoice): string[] {
+export function changeConsequences(x: Exposure, choice: ExposureChoice): string[] {
   const from = x.host;
   const to = choice.host;
   const moved = !!to && to !== from;
@@ -1081,10 +1080,7 @@ function withDnsNames(store: Obj, names: string[]): Obj {
   return after;
 }
 
-/** The hosts an Ingress serves (its rule hosts), wildcards included. */
-const ruleHosts = (ing: Obj): string[] => ((ing.spec?.rules ?? []) as any[]).map(r => String(r?.host ?? '')).filter(Boolean);
-
-const same = (a: Obj, b: Obj) => a.metadata.namespace === b.metadata.namespace && a.metadata.name === b.metadata.name;
+const sameObject = (a: Obj, b: Obj) => a.metadata.namespace === b.metadata.namespace && a.metadata.name === b.metadata.name;
 
 /**
  * What a change of the store's accepted host names means, one line each,
@@ -1112,21 +1108,24 @@ export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: 
 }
 
 /**
- * One change preview of an Exposure change: the Ingress, or the store when
- * its accepted host names (hosting.dnsNames) change with virtual-host
- * style.
+ * One change preview of an Exposure change: the Ingress (created, updated
+ * or deleted), or an update of the store when its accepted host names
+ * (hosting.dnsNames) change. `before` is the object as it is, `after` as it
+ * will be; each is there exactly when the op has it.
  */
-export interface ExposureStep {
-  target: 'store' | 'ingress';
-  op: 'create' | 'update' | 'delete';
-  /** The object as it is (update, delete). */
-  before?: Obj;
-  /** The object as it will be (create, update). */
-  after?: Obj;
+export type ExposureStep = {
   consequences: string[];
   /** Above the diff of a second preview: what the first one left that only this one fixes. */
   warning?: string;
-}
+} & (StoreStep | IngressStep);
+
+/** The store's preview: an update of its accepted host names. */
+type StoreStep = { target: 'store'; op: 'update'; before: Obj; after: Obj };
+
+type IngressStep =
+  | { target: 'ingress'; op: 'create'; before?: undefined; after: Obj }
+  | { target: 'ingress'; op: 'update'; before: Obj; after: Obj }
+  | { target: 'ingress'; op: 'delete'; before: Obj; after?: undefined };
 
 /** The change previews of an Exposure change, in a row. */
 export interface ExposurePlan {
@@ -1146,28 +1145,25 @@ function namesChange(before: Obj, after: Obj): string {
 }
 
 /**
- * The store's preview for the host virtual-host style lists: `was` before,
- * `will` after (null: none). `ingress`: the Exposure's Ingress as it is and
- * as it will be (null once removed), so the hosts RGW refuses afterwards
- * count it as it will be.
+ * The store's preview for the host virtual-host style lists: `listedBefore`
+ * before the change, `listedAfter` after it (null: none). `ingress`: the
+ * Exposure's Ingress as it is and as it will be (null once removed), so the
+ * hosts RGW refuses afterwards count it as it will be.
  */
 function storeStep(
   store: Obj,
-  was: string | null,
-  will: string | null,
+  listedBefore: string | null,
+  listedAfter: string | null,
   ingresses: Obj[] | null,
   ingress: { before: Obj | null; after: Obj | null }
-): ExposureStep | null {
-  if (was === will) return null;
-  const after = dnsNamesUpdate(store, { add: will ?? undefined, remove: was ?? undefined });
+): (ExposureStep & StoreStep) | null {
+  if (listedBefore === listedAfter) return null;
+  const after = dnsNamesUpdate(store, { add: listedAfter ?? undefined, remove: listedBefore ?? undefined });
   if (!after) return null;
   const { before: old, after: now } = ingress;
-  const others = [...(ingresses ?? []).filter(i => !(old && same(i, old)) && !(now && same(i, now))), ...(now ? [now] : [])];
+  const others = [...(ingresses ?? []).filter(i => !(old && sameObject(i, old)) && !(now && sameObject(i, now))), ...(now ? [now] : [])];
   return { target: 'store', op: 'update', before: store, after, consequences: dnsNamesConsequences(store, after, others) };
 }
-
-/** The Ingress's host: none before it is created or once it is deleted. */
-const servedHost = (ing: Obj | undefined): string | null => (ing ? ruleHosts(ing).find(h => !h.includes('*')) ?? null : null);
 
 /**
  * The two previews in a row. The order follows one rule: the wildcard rule
@@ -1176,28 +1172,28 @@ const servedHost = (ing: Obj | undefined): string | null => (ing ? ruleHosts(ing
  * first. Each preview says what the other does, and `stopped` what was
  * applied and what was not when the second is not applied.
  */
-function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, storeFirst: boolean): ExposurePlan {
+function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (ExposureStep & StoreStep) | null, storeFirst: boolean): ExposurePlan {
   if (!st) return { steps: [ingress], stopped: null };
   const n = store.metadata.name;
   const name = (ingress.after ?? ingress.before)?.metadata.name;
-  const change = `the hosting.dnsNames of ${n} ${namesChange(st.before as Obj, st.after as Obj)}`;
-  const listed = dnsNamesOf((storeFirst ? st.after : st.before) as Obj);
+  const change = `the hosting.dnsNames of ${n} ${namesChange(st.before, st.after)}`;
+  const listed = dnsNamesOf(storeFirst ? st.after : st.before);
   // What the Ingress serves once the first preview is applied, and whether RGW refuses it.
   const served = storeFirst ? servedHost(ingress.before) : servedHost(ingress.after);
   const refused = !!served && listed.length > 0 && !listed.includes(served);
   const ingressText =
     ingress.op === 'create'
-      ? `the Ingress ${name} for ${words(ruleHosts(ingress.after as Obj))}`
+      ? `the Ingress ${name} for ${words(ruleHosts(ingress.after))}`
       : ingress.op === 'delete'
       ? `the removal of the Ingress ${name}`
-      : `the change of the Ingress ${name}, which then serves ${words(ruleHosts(ingress.after as Obj))}`;
+      : `the change of the Ingress ${name}, which then serves ${words(ruleHosts(ingress.after))}`;
   if (storeFirst) {
     const host = servedHost(ingress.after) ?? '';
     st.consequences.push(`The Ingress's preview follows: ${ingressText}. The rule for ${wildcard(host)} exists only while RGW lists ${host}, so the store goes first.`);
     ingress.consequences.push(`Since the previous preview the hosting.dnsNames of ${n} lists ${host}, so RGW takes the bucket from the host in http://<bucket>.${host}.`);
   } else {
     // Other names keep the list set without the Exposure's own host: RGW refuses it once both previews are applied.
-    const final = dnsNamesOf(st.after as Obj);
+    const final = dnsNamesOf(st.after);
     const lost = servedHost(ingress.after);
     ingress.consequences.push(
       `The store's preview follows: ${change}. That restarts the gateways of ${n}, and RGW refuses hosts not listed afterwards${
@@ -1211,7 +1207,7 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
     if (refused) st.warning = `The Ingress ${name} serves ${served} since the previous preview: RGW refuses ${served} until this change lists it.`;
   }
   // What Cairn meant to take out of the list and leaves in it.
-  const kept = dnsNamesOf(st.before as Obj).filter(x => !dnsNamesOf(st.after as Obj).includes(x));
+  const kept = dnsNamesOf(st.before).filter(x => !dnsNamesOf(st.after).includes(x));
   const lines = [
     `Applied: ${storeFirst ? change : ingressText}.`,
     `Not applied: ${storeFirst ? ingressText : change}.`,
@@ -1240,8 +1236,8 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
  * `ingresses`: the store's namespace, for the hosts RGW refuses afterwards.
  */
 export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
-  const ingress: ExposureStep = { target: 'ingress', op: 'create', after: exposureIngress(store, choice), consequences: exposeConsequences(store, choice) };
-  return inRow(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, { before: null, after: ingress.after ?? null }) : null, true);
+  const ingress: ExposureStep & IngressStep = { target: 'ingress', op: 'create', after: exposureIngress(store, choice), consequences: exposeConsequences(store, choice) };
+  return planInOrder(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, { before: null, after: ingress.after }) : null, true);
 }
 
 /**
@@ -1253,18 +1249,19 @@ export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] 
 export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const after = exposureUpdate(x, choice);
   if (!updatePatch(x.ingress, after).length) return { steps: [], stopped: null };
-  const was = x.virtualHost ? x.host : null;
-  const will = choice.virtualHost ?? x.virtualHost ? choice.host || x.host : null;
+  const listedBefore = x.virtualHost ? x.host : null;
+  const listedAfter = choice.virtualHost ?? x.virtualHost ? choice.host || x.host : null;
   // The option on before and after: a host change replaces the old host in a set list; an unset list stays unset (only turning the option on sets it).
-  const st = was && will && !dnsNamesOf(store).length ? null : storeStep(store, was, will, ingresses, { before: x.ingress, after });
-  const ingress: ExposureStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(store, x, choice) };
-  return inRow(store, ingress, st, !!will && !was);
+  const st =
+    listedBefore && listedAfter && !dnsNamesOf(store).length ? null : storeStep(store, listedBefore, listedAfter, ingresses, { before: x.ingress, after });
+  const ingress: ExposureStep & IngressStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(x, choice) };
+  return planInOrder(store, ingress, st, !!listedAfter && !listedBefore);
 }
 
 /** The previews of Remove: the Ingress; with virtual-host style, then the store's accepted host names lose its host. */
 export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposurePlan {
-  const ingress: ExposureStep = { target: 'ingress', op: 'delete', before: x.ingress, consequences: removeConsequences(store, x) };
-  return inRow(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, { before: x.ingress, after: null }) : null, false);
+  const ingress: ExposureStep & IngressStep = { target: 'ingress', op: 'delete', before: x.ingress, consequences: removeConsequences(store, x) };
+  return planInOrder(store, ingress, x.virtualHost ? storeStep(store, x.host, null, ingresses, { before: x.ingress, after: null }) : null, false);
 }
 
 /**
@@ -1276,7 +1273,7 @@ export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): Ex
  * would set it, and RGW would refuse every other host). `ingresses`: the
  * store's namespace, for the hosts RGW still refuses afterwards.
  */
-export function addHostStep(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposureStep | null {
+export function addHostStep(store: Obj, x: Exposure, ingresses: Obj[] | null): (ExposureStep & StoreStep) | null {
   const missing = refusedHosts(store, x);
   if (!missing.length) return null;
   const after = withDnsNames(store, [...dnsNamesOf(store), ...missing]);
