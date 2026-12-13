@@ -58,3 +58,15 @@ describe('Exposures (Ingresses)', () => {
     expect(verbs('cairn-admin', 'networking.k8s.io', 'ingressclasses')).toEqual([]);
   });
 });
+
+describe("Exposure TLS (cert-manager's issuers and Certificates)", () => {
+  it('cairn-viewer reads ClusterIssuers, Issuers and Certificates', () => {
+    for (const resource of ['clusterissuers', 'issuers', 'certificates']) expect(verbs('cairn-viewer', 'cert-manager.io', resource)).toEqual(['get', 'list', 'watch']);
+  });
+
+  it('no role writes them: cert-manager issues the certificate from the Ingress', () => {
+    for (const role of ['cairn-viewer', 'cairn-editor', 'cairn-editor-rules', 'cairn-admin'])
+      for (const resource of ['clusterissuers', 'issuers', 'certificates'])
+        expect(verbs(role, 'cert-manager.io', resource).filter(v => !['get', 'list', 'watch'].includes(v))).toEqual([]);
+  });
+});

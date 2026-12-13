@@ -1,7 +1,7 @@
 /*
- * The Expose fields: the IngressClass, the host and the extra annotations
- * of an object store's Exposure, with the warnings and notes the model
- * returns. Controlled and
+ * The Expose fields: the IngressClass, the host, the TLS certificate and
+ * the extra annotations of an object store's Exposure, with the warnings
+ * and notes the model returns. Controlled and
  * without reads of its own: the dialog around it keeps the form and the
  * cluster context (src/api/exposureOps.ts useExposureContext), so the same
  * fields serve the Expose dialog, the Change dialog and the create-store
@@ -13,7 +13,7 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import IconButton from '@mui/material/IconButton';
 import React from 'react';
-import { AnnotationRow, ExposureForm, ExposureView } from '../../model/exposure';
+import { AnnotationRow, ExposureForm, ExposureView, tlsKey } from '../../model/exposure';
 import { Notice } from '../../ui/kit';
 import { useTokens } from '../../ui/useTokens';
 import { Choice, Field, Row } from '../cephfs/formkit';
@@ -71,6 +71,25 @@ export function ExposeFields({
           mono
         />
       </Row>
+      <Choice
+        label="TLS certificate"
+        value={tlsKey(choice.tls)}
+        onChange={k => onChange({ ...form, tls: view.tls.find(o => tlsKey(o.tls) === k)?.tls ?? null })}
+        options={view.tls.map(o => ({
+          value: tlsKey(o.tls),
+          label: (
+            <span>
+              {o.label}
+              {o.detail && (
+                <Box component="span" sx={{ ml: 1, color: t.muted, fontSize: 12.5 }}>
+                  {o.detail}
+                </Box>
+              )}
+            </span>
+          ),
+        }))}
+        help={view.tlsHelp}
+      />
       {view.warnings.map(w => (
         <Notice key={w} tone="warn">
           {w}
@@ -103,7 +122,7 @@ function Annotations({
       <Box>
         <Box sx={{ fontSize: 13.5, fontWeight: 600 }}>Annotations</Box>
         <Box sx={{ fontSize: 12.5, color: t.muted }}>
-          For controller features Cairn does not set, such as a Traefik middleware. On the same key your value wins over Cairn's.
+          For controller features Cairn does not set, such as a Traefik middleware. The TLS certificate sets cert-manager's issuer annotation. On the same key your value wins over Cairn's.
         </Box>
       </Box>
       {rows.map((r, i) => (

@@ -3,7 +3,9 @@
 #   cairn-viewer   sees what Kubernetes knows: Rook resources and their status
 #                  (health and capacity as Rook reports them), StorageClasses,
 #                  snapshot classes, volumes, CSI drivers, Rook pods and events,
-#                  Ingresses and IngressClasses (object store Exposures).
+#                  Ingresses and IngressClasses (object store Exposures),
+#                  cert-manager's ClusterIssuers, Issuers and Certificates (the
+#                  TLS choices of an Exposure and its certificate's state).
 #                  No live Ceph state, no operations.
 #   cairn-editor   + creates, edits and deletes Rook resources (pools, file
 #                  systems, object stores, users, clients…), StorageClasses,
@@ -44,6 +46,9 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [networking.k8s.io]
     resources: [ingresses, ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [cert-manager.io]
+    resources: [clusterissuers, issuers, certificates]
     verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [deployments, daemonsets, replicasets]
