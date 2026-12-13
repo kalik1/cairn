@@ -4,6 +4,7 @@ import {
   changeForm,
   exposeBlocker,
   exposeConsequences,
+  exposeOnCreateBlocker,
   Exposure,
   ExposureContext,
   ExposureForm,
@@ -15,11 +16,13 @@ import {
   removeConsequences,
   staleHost,
   storeDeleteConsequences,
+  storeEndpoints,
   storeExposures,
 } from './exposure';
 import {
   ARGO_INGRESS,
   CAIRN_INGRESS,
+  CREATED_STORE,
   HAND_MADE_INGRESS,
   HEADLAMP_INGRESS,
   HTTPS_ONLY_STORE,
@@ -30,6 +33,7 @@ import {
   SHARED_INGRESS,
   STORE,
 } from './exposure.fixtures';
+import { DEFAULT_STORE_FORM, objectStoreCR } from './object';
 import { jsonPatch } from './patch';
 import { Obj } from './types';
 
@@ -538,5 +542,57 @@ describe('what deleting the store means for its Exposures', () => {
   it('has nothing to say without Exposures, and says what it cannot know when Ingresses could not be read', () => {
     expect(storeDeleteConsequences(STORE, K4ALL_INGRESSES)).toEqual([]);
     expect(storeDeleteConsequences(STORE, null)).toEqual([expect.stringMatching(/could not read the Ingresses of rook-ceph/i)]);
+  });
+});
+
+describe('the endpoints shown for a store, its users and its bucket claims', () => {
+  it('are the Cluster endpoint Rook reports and the Exposed endpoints of its Exposures', () => {
+    expect(storeEndpoints(STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS, CAIRN_INGRESS])).toEqual({
+      cluster: ['http://rook-ceph-rgw-test-store.rook-ceph.svc:80'],
+      exposed: ['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io'],
+    });
+  });
+
+  it('have no Exposed endpoint when the store has no Exposure', () => {
+    expect(storeEndpoints(STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS]).exposed).toEqual([]);
+  });
+
+  it('list each Exposed endpoint once when two Exposures serve the same host', () => {
+    const twin = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, name: 's3-test-store-twin', uid: '00000000-0000-4000-8000-000500000010' } };
+    expect(storeEndpoints(STORE, [CAIRN_INGRESS, twin]).exposed).toEqual(['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io']);
+  });
+
+  it('do not know the Exposed endpoints while the Ingresses cannot be read', () => {
+    expect(storeEndpoints(STORE, null)).toEqual({ cluster: ['http://rook-ceph-rgw-test-store.rook-ceph.svc:80'], exposed: null });
+  });
+});
+
+describe('exposing a store while creating it', () => {
+  /* The store the create-store form is about to create: it does not exist yet, so it has no uid. */
+  const NEW_STORE = objectStoreCR({ ...DEFAULT_STORE_FORM, name: 'test-store' });
+
+  it('can, when no Ingress holds the name s3-<store> in its namespace', () => {
+    expect(exposeOnCreateBlocker(NEW_STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS])).toBeNull();
+    expect(exposeOnCreateBlocker(NEW_STORE, [{ ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, namespace: 'apps' } }])).toBeNull();
+  });
+
+  it('cannot while an Ingress holds the name s3-<store>, even one an earlier store of that name owned', () => {
+    const handMade = { ...CAIRN_INGRESS, metadata: { name: 's3-test-store', namespace: 'rook-ceph', uid: 'x' } };
+    expect(exposeOnCreateBlocker(NEW_STORE, [handMade])).toMatch(/rook-ceph\/s3-test-store/);
+    expect(exposeOnCreateBlocker(NEW_STORE, [CAIRN_INGRESS])).toMatch(/rook-ceph\/s3-test-store/);
+  });
+
+  it('exposes the store the API server just created, owned through the uid of its answer', () => {
+    const { choice } = exposureView(NEW_EXPOSURE, onK4all());
+    expect(exposeBlocker(CREATED_STORE, K4ALL_INGRESSES)).toBeNull();
+    const ing = exposureIngress(CREATED_STORE, choice);
+    expect(ing.metadata.ownerReferences).toEqual([{ apiVersion: 'ceph.rook.io/v1', kind: 'CephObjectStore', name: 'test-store', uid: '00000000-0000-4000-8000-000500000009' }]);
+    expect(storeExposures(CREATED_STORE, [ing]).map(x => x.host)).toEqual(['s3-test-store.192.0.2.10.nip.io']);
+  });
+
+  it('says bucket claims keep the Cluster endpoint before Rook reports it', () => {
+    const lines = exposeConsequences(CREATED_STORE, exposureView(NEW_EXPOSURE, onK4all()).choice).join('\n');
+    expect(lines).toContain('keep the Cluster endpoint: give the Exposed endpoint');
+    expect(lines).not.toMatch(/undefined/);
   });
 });

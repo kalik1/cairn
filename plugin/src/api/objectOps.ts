@@ -30,13 +30,15 @@ export const userInfoQueries = (store: Obj, uids: string[]): CephQuery[] => uids
 
 export const USER_INFO_LIMIT = 100;
 
-const after = (refresh?: () => void, onDone?: () => void) => () => {
+/** After an apply: fresh object queries, then `onDone` with the API server's answer (the object created or changed). */
+const after = (refresh?: () => void, onDone?: (result: unknown) => void) => (result: unknown) => {
   invalidateCephQueries(OBJECT_KEY);
   refresh?.();
-  onDone?.();
+  onDone?.(result);
 };
 
-export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void } = {}): Promise<boolean> {
+/** `onDone` gets the created store as the API server answers it, with its uid. */
+export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (created: unknown) => void } = {}): Promise<boolean> {
   const gw = cr.spec?.gateway ?? {};
   const n = cr.metadata.name;
   return previewChange({
@@ -161,7 +163,7 @@ export function createClaim(obc: Obj, sc: Obj | undefined, o: { refresh?: () => 
     target: `obc ${obc.metadata.namespace}/${obc.metadata.name}`,
     consequences: [
       `The provisioner creates a bucket${obc.spec?.bucketName ? ` ${obc.spec.bucketName}` : ` named ${obc.metadata.name}-<random>`} and a user that owns it.`,
-      `It writes the bucket's address to the ConfigMap ${obc.metadata.name} and its keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
+      `It writes the bucket name and the store's Cluster endpoint to the ConfigMap ${obc.metadata.name} and the keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
       sc?.reclaimPolicy === 'Retain' ? 'The StorageClass retains buckets: deleting the claim keeps the bucket.' : 'Deleting the claim later deletes the bucket and its objects.',
     ],
     onDone: after(o.refresh, o.onDone),

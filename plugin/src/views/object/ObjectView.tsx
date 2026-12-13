@@ -21,7 +21,7 @@ import { useTokens } from '../../ui/useTokens';
 import { PhaseLabel, podState } from '../cephfs/formkit';
 import { Go } from '../cephfs/fsParts';
 import { openCreateClaim, openCreateClass, openCreateStore } from './objDialogs';
-import { useStoreLive } from './objParts';
+import { useStoreEndpoints, useStoreLive } from './objParts';
 import { StoreDetail } from './StoreDetail';
 
 export function ObjectView({ store, tab }: { store?: string; tab?: string }) {
@@ -84,6 +84,7 @@ function StoreStratum({ store }: { store: Obj }) {
   const ceph = useCeph();
   const info = storeInfo(store, kube.rookPods.items);
   const live = useStoreLive(store, false);
+  const endpoints = useStoreEndpoints(store);
   const data = ceph.core.pools.find(p => p.name === `${info.name}.rgw.buckets.data`);
   const pools = storePools(info.name, ceph.core.pools).filter(p => p.name !== '.rgw.root');
   const ready = info.phase === 'Ready';
@@ -127,8 +128,25 @@ function StoreStratum({ store }: { store: Obj }) {
             {info.readyPods} of {info.instances} gateway{info.instances === 1 ? '' : 's'} ready
           </Box>
         </Box>
-        <Box sx={{ fontSize: 12.5, color: t.basaltMuted, overflowWrap: 'anywhere' }}>
-          {info.endpoints.length ? <Box component="span" sx={{ fontFamily: t.font.mono }}>{info.endpoints.join(', ')}</Box> : 'No endpoint reported yet'}
+        <Box sx={{ display: 'grid', gap: 0.25, fontSize: 12.5, color: t.basaltMuted, overflowWrap: 'anywhere' }}>
+          <Box>
+            Cluster endpoint{' '}
+            {endpoints.cluster.length ? (
+              <Box component="span" sx={{ fontFamily: t.font.mono, color: t.basaltText }}>
+                {endpoints.cluster.join(', ')}
+              </Box>
+            ) : (
+              'not reported yet'
+            )}
+          </Box>
+          {!!endpoints.exposed?.length && (
+            <Box>
+              Exposed endpoint{' '}
+              <Box component="span" sx={{ fontFamily: t.font.mono, color: t.basaltText }}>
+                {endpoints.exposed.join(', ')}
+              </Box>
+            </Box>
+          )}
         </Box>
       </Box>
       <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 1.5 }}>
@@ -241,8 +259,8 @@ export function ClaimsPanel({ claims, store, onOpen, activeKey }: { claims: Clai
         onOpen={onOpen ?? (c => c.store && nav.go('object', c.store.name, 'claims'))}
         empty={
           <Empty icon="mdi:bucket-outline" title="No bucket claim">
-            An app asks for a bucket with an ObjectBucketClaim in its namespace; its pods read the address and keys from a ConfigMap and a Secret named after
-            the claim.
+            An app asks for a bucket with an ObjectBucketClaim in its namespace; its pods read the store's Cluster endpoint and the keys from a ConfigMap and a
+            Secret named after the claim.
           </Empty>
         }
       />

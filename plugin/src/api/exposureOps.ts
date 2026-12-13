@@ -4,7 +4,8 @@
  * server-side dry run, Apply; a change is a JSON Patch with a test for
  * each edited field). The decisions are in src/model/exposure.ts.
  * Ingresses of the Rook namespace are watched (useKube), so the store band
- * shows a new Exposure without a refresh.
+ * shows a new Exposure without a refresh. The create-store form chains the
+ * store's preview and the Exposure's (createStoreWithExposure).
  */
 
 import React from 'react';
@@ -24,8 +25,10 @@ import {
 import { jsonPatch } from '../model/patch';
 import { Obj } from '../model/types';
 import { previewChange } from '../ui/ChangeDialog';
+import { confirm } from '../ui/dialogs';
 import { useK4all } from './k4all';
 import { useAllIngresses, useKube } from './kube';
+import { createStore } from './objectOps';
 import { Attrs, useCanState } from './permissions';
 
 /** An access review on Ingresses; without a namespace, cluster-wide. */
@@ -115,4 +118,37 @@ export function removeExposure(store: Obj, x: Exposure): Promise<boolean> {
     action: 'Remove Exposure',
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
   });
+}
+
+/**
+ * The create-store form's change previews in a row: the store first, then,
+ * when the form exposes it, its Exposure, whose owner reference needs the
+ * uid the API server gives the store. 'cancelled' when the store's preview
+ * is closed without applying: the form stays open with its values. Once the
+ * store exists the flow is done whatever the Exposure step does
+ * (`onStoreCreated` closes the form then), and a store left without its
+ * Exposure is said so.
+ */
+export async function createStoreWithExposure(
+  cr: Obj,
+  choice: ExposureChoice | null,
+  o: { onStoreCreated?: () => void } = {}
+): Promise<'done' | 'cancelled'> {
+  const answer: { store: Obj | null } = { store: null };
+  if (!(await createStore(cr, { onDone: r => (answer.store = r as Obj) }))) return 'cancelled';
+  o.onStoreCreated?.();
+  if (!choice) return 'done';
+  const created = answer.store;
+  const n = cr.metadata.name;
+  if (created?.metadata?.uid && (await exposeStore(created, choice))) return 'done';
+  await confirm({
+    infoOnly: true,
+    title: `${n} was created without an Exposure`,
+    body: `Rook is creating ${n}; it will answer only inside the cluster, on its Cluster endpoint. ${
+      created?.metadata?.uid
+        ? "The Exposure's change preview was closed before it was applied."
+        : "The API server's answer carried no uid for the Exposure's owner reference."
+    } Expose it from the store page when you are ready: its band offers Expose.`,
+  });
+  return 'done';
 }
