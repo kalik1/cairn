@@ -9,8 +9,10 @@
  * Virtual-host style also changes the store's accepted host names
  * (hosting.dnsNames): Expose, Change and Remove then run the model's two
  * previews in a row (exposePlan, changePlan, removePlan), on the store as
- * the API server has it now. "Add" lists the host of an Exposure that RGW
- * refuses in the store's accepted host names, on the store read again too.
+ * the API server has it now; a plan with a store step is refused there when
+ * the role may not change the store. "Add" lists the hosts of an Exposure
+ * that RGW refuses in the store's accepted host names, on the store read
+ * again too.
  * cert-manager's issuers and Certificates are polled, and only once
  * discovery says the cert-manager.io group is served: without cert-manager
  * nothing is read and only the controller's certificate is offered.
@@ -124,7 +126,8 @@ export function useExposureContext(store: { name: string; namespace: string }): 
   const listAll = useCanState(ingressAttrs('list')) === true;
   const all = useAllIngresses(listAll);
   const allIngresses = listAll && all.loaded && !all.error ? all.items : null;
-  const classes = kube.ingressClasses.forbidden ? null : kube.ingressClasses.items;
+  const ic = kube.ingressClasses;
+  const classes = ic.forbidden ? null : !ic.loaded ? 'loading' : ic.error ? 'failed' : ic.items;
   const k4allIng = React.useMemo(() => k4allIngress({ k4all, ingresses: allIngresses ?? [] }), [k4all, allIngresses]);
   const { clusterIssuers, issuers } = useIssuers(store.namespace);
   return React.useMemo(
@@ -183,18 +186,33 @@ function storePreview(step: ExposureStep, onDone?: () => void): ChangeOptions {
   };
 }
 
-/** Runs after a store preview is applied (Add, or virtual-host style): the page reads the store list again. */
+/** What the store page passes to the writes that may change the store's accepted host names. */
 export interface StoreChanged {
+  /** Runs after a store preview is applied (Add, or virtual-host style): the page reads the store list again. */
   onStoreChanged?: () => void;
+  /** Why the role may not change the store (an access review), or null: a plan with a store step is then refused with it, before any preview. */
+  storeDenied?: string | null;
 }
 
 /**
  * Runs the plan's previews in a row. False when the first is not applied
- * (nothing changed: the form stays open); true once it is, and when the
- * second is not, an information dialog says what was applied and what was
- * not. 'unchanged' when the plan has no step.
+ * (nothing changed: the form stays open), or when the plan changes the
+ * store and the role may not (an information dialog says why); true once
+ * the first is applied, and when the second is not, an information dialog
+ * says what was applied and what was not. 'unchanged' when the plan has no
+ * step. The plan is built on the store as read again, so the gate follows
+ * it, not the page's copy.
  */
-async function runPlan(plan: ExposurePlan, ingressPreview: (step: ExposureStep) => ChangeOptions, o: StoreChanged = {}): Promise<boolean | 'unchanged'> {
+async function runPlan(
+  store: Obj,
+  plan: ExposurePlan,
+  ingressPreview: (step: ExposureStep) => ChangeOptions,
+  o: StoreChanged = {}
+): Promise<boolean | 'unchanged'> {
+  if (o.storeDenied && plan.steps.some(s => s.target === 'store')) {
+    await confirm({ infoOnly: true, title: `Cairn cannot change the accepted host names of ${store.metadata.name}`, body: `${o.storeDenied}.` });
+    return false;
+  }
   const [first, second] = plan.steps.map(s => (s.target === 'store' ? storePreview(s, o.onStoreChanged) : ingressPreview(s)));
   if (!first) return 'unchanged';
   if (!(await previewChange(first))) return false;
@@ -210,7 +228,7 @@ async function runPlan(plan: ExposurePlan, ingressPreview: (step: ExposureStep) 
  */
 export async function exposeStore(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null = null, o: StoreChanged = {}): Promise<boolean> {
   const s = await storeNow(store, !!choice.virtualHost);
-  const done = await runPlan(exposePlan(s, choice, ingresses), step => ({
+  const done = await runPlan(s, exposePlan(s, choice, ingresses), step => ({
     title: `Expose ${s.metadata.name}`,
     op: 'create',
     after: step.after,
@@ -238,7 +256,8 @@ export async function changeExposure(
 ): Promise<boolean | 'unchanged'> {
   const s = await storeNow(store, x.virtualHost || !!choice.virtualHost);
   const before = asIngress(x.ingress);
-  return runPlan(changePlan(s, { ...x, ingress: before }, choice, ingresses), step => ({
+  const className = choice.className || x.className;
+  return runPlan(s, changePlan(s, { ...x, ingress: before }, choice, ingresses), step => ({
     title: `Change the Exposure ${before.metadata.name}`,
     op: 'update',
     before,
@@ -246,7 +265,7 @@ export async function changeExposure(
     consequences: step.consequences,
     action: 'Change',
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
-    note: `The ingress controller of class ${choice.className || x.className || 'the default class'} serves it.`,
+    note: className ? `The ingress controller of class ${className} serves it.` : 'The ingress controller of the default class serves it.',
   }), o);
 }
 
@@ -254,11 +273,12 @@ export async function changeExposure(
 export async function removeExposure(store: Obj, x: Exposure, ingresses: Obj[] | null = null, o: StoreChanged = {}): Promise<boolean> {
   const s = await storeNow(store, x.virtualHost);
   const before = asIngress(x.ingress);
-  const done = await runPlan(removePlan(s, { ...x, ingress: before }, ingresses), step => ({
+  const done = await runPlan(s, removePlan(s, { ...x, ingress: before }, ingresses), step => ({
     title: `Remove the Exposure ${before.metadata.name}`,
     op: 'delete',
     before,
     danger: true,
+    typeToConfirm: before.metadata.name,
     consequences: step.consequences,
     action: 'Remove Exposure',
     target: `ingress ${before.metadata.namespace}/${before.metadata.name}`,
@@ -267,28 +287,28 @@ export async function removeExposure(store: Obj, x: Exposure, ingresses: Obj[] |
 }
 
 /**
- * "Add" on an Exposure whose host RGW refuses: previews adding the host,
- * with the Service's in-cluster names, to the store's accepted host names
- * (hosting.dnsNames), on the store as the API server has it now. When RGW
- * accepts the host there already (listed meanwhile, or the list no longer
- * set), says so instead, and the page reads the store again then too.
- * Resolves true once applied. `ingresses`: the store's namespace, for the
- * hosts RGW still refuses.
+ * "Add" on an Exposure with hosts RGW refuses: previews adding those hosts,
+ * and nothing else, to the store's accepted host names (hosting.dnsNames),
+ * on the store as the API server has it now. When RGW accepts them there
+ * already (listed meanwhile, or the list no longer set), says so instead,
+ * and the page reads the store again then too. Resolves true once applied.
+ * `ingresses`: the store's namespace, for the hosts RGW still refuses.
  */
 export async function addAcceptedHost(store: Obj, x: Exposure, ingresses: Obj[] | null, o: StoreChanged = {}): Promise<boolean> {
   const s = await storeNow(store, true);
   const n = s.metadata.name;
+  const ing = x.ingress.metadata.name;
   const step = addHostStep(s, x, ingresses);
   if (!step) {
     await confirm({
       infoOnly: true,
-      title: `RGW accepts ${x.host}`,
-      body: `Since the page read ${n}, its hosting.dnsNames lists ${x.host} or is no longer set: there is nothing to add.`,
+      title: 'Nothing to add',
+      body: `Since the page read ${n}, its hosting.dnsNames lists every host of the Ingress ${ing}, or is no longer set: RGW accepts them.`,
     });
     o.onStoreChanged?.();
     return false;
   }
-  return previewChange({ ...storePreview(step, o.onStoreChanged), title: `Add ${x.host} to the accepted host names of ${n}`, action: 'Add host' });
+  return previewChange({ ...storePreview(step, o.onStoreChanged), title: `Add to the accepted host names of ${n}`, action: 'Add' });
 }
 
 /**

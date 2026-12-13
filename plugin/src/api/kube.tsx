@@ -88,6 +88,11 @@ export interface KubeData {
   refresh: () => void;
 }
 
+/** A list's items once it answered without an error; null while loading, when denied, or after an error (which is not "none"). */
+export function readItems(l: ListState): Obj[] | null {
+  return l.loaded && !l.error ? l.items : null;
+}
+
 function useList(cls: any, opts?: Record<string, any>): ListState {
   const res = cls.useList(opts ?? {});
   const items: any[] | null = (res as any).items ?? (res as any)[0] ?? null;

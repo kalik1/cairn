@@ -7,15 +7,13 @@
 import Box from '@mui/material/Box';
 import React from 'react';
 import { changeExposure, createStoreWithExposure, exposeStore, ingressAttrs, useExposureContext } from '../../api/exposureOps';
-import { useKube } from '../../api/kube';
+import { readItems, useKube } from '../../api/kube';
 import { createBucketClass, createClaim, createUser } from '../../api/objectOps';
 import { rookAttrs, useCan } from '../../api/permissions';
 import {
   bucketNameNote,
   changeForm,
-  changePlan,
   exposeOnCreateBlocker,
-  exposePlan,
   Exposure,
   exposureName,
   exposureView,
@@ -69,7 +67,7 @@ function CreateStoreDialog({ close }: { close: () => void }) {
   const denied = canExpose ? null : `Your role does not allow creating Ingresses in ${f.namespace}: it takes cairn-admin there`;
   // A denial that arrives late switches the section off.
   const exposing = expose && canExpose;
-  const blocker = exposing ? exposeOnCreateBlocker(objectStoreCR(f), kube.ingresses.items) : null;
+  const blocker = exposing ? exposeOnCreateBlocker(objectStoreCR(f), readItems(kube.ingresses)) : null;
   const submit = async () => {
     setTried(true);
     if (Object.keys(all).length) return;
@@ -183,17 +181,13 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
     setTried(true);
     setError(null);
     if (Object.keys(view.problems).length) return;
-    // A host change with virtual-host style on changes the store too.
-    const plan = exposure ? changePlan(store, exposure, view.choice, null) : exposePlan(store, view.choice, null);
-    if (storeDenied && plan.steps.some(st => st.target === 'store')) {
-      setError(storeDenied);
-      return;
-    }
+    // A host change with virtual-host style on may change the store too: the ops decide on the store as read again, and refuse with storeDenied.
+    const o = { onStoreChanged: kube.refresh, storeDenied };
     if (!exposure) {
-      if (await exposeStore(store, view.choice, ingresses, { onStoreChanged: kube.refresh })) close();
+      if (await exposeStore(store, view.choice, ingresses, o)) close();
       return;
     }
-    const done = await changeExposure(store, exposure, view.choice, ingresses, { onStoreChanged: kube.refresh });
+    const done = await changeExposure(store, exposure, view.choice, ingresses, o);
     if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate, virtual-host style or the annotations first.');
     else if (done) close();
   };

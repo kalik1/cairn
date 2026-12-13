@@ -16,8 +16,8 @@
  * names (hosting.dnsNames); a change that touches both the store and the
  * Ingress is two change previews in a row, in the order the plans say.
  * Once that list is set RGW refuses every host it does not name: an
- * Exposure of any kind whose host is missing gets a warning, and "Add"
- * lists the host (one preview, on the store).
+ * Exposure of any kind with a host missing gets a warning, and "Add" lists
+ * its missing hosts, and only them (one preview, on the store).
  * Cairn never adds a redirect, nor anything that makes the router
  * TLS-only. The store's advertised endpoint is never touched (ADR-0001).
  */
@@ -31,6 +31,8 @@ import { Obj } from './types';
 
 /** On Headlamp's Ingress, the host the k4all operator gave the dashboard: `dashboard.<IP>.nip.io`. */
 const K4ALL_DASHBOARD_HOST = 'k4all.magesgate.com/dashboard-host';
+/** Headlamp's Ingress, which the k4all operator annotates: named after the Helm release, in the namespace k4all runs Headlamp in (headlamp by default). */
+const K4ALL_HEADLAMP_INGRESS = 'headlamp';
 /** k4all's IngressClass until the operator publishes it (k4all-operator#129). */
 const K4ALL_CLASS = 'traefik';
 
@@ -75,6 +77,7 @@ export function k4allIngress(o: { k4all: boolean; ingresses: Obj[] }): K4allIngr
   if (!o.k4all) return { address: null, className: null };
   let address: string | null = null;
   for (const i of o.ingresses) {
+    if (i.metadata.name !== K4ALL_HEADLAMP_INGRESS) continue;
     const m = /^dashboard\.(.+)\.nip\.io$/.exec(i.metadata.annotations?.[K4ALL_DASHBOARD_HOST] ?? '');
     address = m ? ipv4(m[1]) : null;
     if (address) break;
@@ -247,6 +250,16 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
 }
 
 /**
+ * The Ingress the store owns in its namespace: Cairn made it, whatever it
+ * routes to now (only to the store, to other Services too, or no longer to
+ * the store). Null when there is none: the store band offers Expose only
+ * then.
+ */
+export function ownedIngress(store: Obj, ingresses: Obj[]): Obj | null {
+  return ingresses.find(i => i.metadata.namespace === store.metadata.namespace && ownedBy(i, store)) ?? null;
+}
+
+/**
  * Why the store cannot get Cairn's Exposure, or null. Cairn makes at most
  * one per store. The Exposure routes to the Service port named `http`,
  * which Rook adds only when the store has a gateway port (not just
@@ -254,8 +267,7 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
  */
 export function exposeBlocker(store: Obj, ingresses: Obj[]): string | null {
   const n = store.metadata.name;
-  const ns = store.metadata.namespace;
-  const owned = ingresses.find(i => i.metadata.namespace === ns && ownedBy(i, store));
+  const owned = ownedIngress(store, ingresses);
   if (owned) return `${n} already has Cairn's Exposure ${owned.metadata.name}`;
   const https = httpsOnly(store);
   if (https) return https;
@@ -269,9 +281,14 @@ export function exposeBlocker(store: Obj, ingresses: Obj[]): string | null {
  * Why the create-store form cannot expose the store it is about to create,
  * or null. The store does not exist yet, so any Ingress named `s3-<store>`
  * in its namespace is in the way: one made by hand, or one an earlier store
- * of that name left to the garbage collector.
+ * of that name left to the garbage collector. `ingresses` null: they could
+ * not be read (loading, denied, an error), so Cairn cannot tell.
  */
-export function exposeOnCreateBlocker(cr: Obj, ingresses: Obj[]): string | null {
+export function exposeOnCreateBlocker(cr: Obj, ingresses: Obj[] | null): string | null {
+  if (!ingresses)
+    return `Cairn could not read the Ingresses of ${cr.metadata.namespace}, so it cannot tell whether ${exposureName(
+      cr.metadata.name
+    )} is taken: wait a moment, or create the store without an Exposure`;
   const held = nameHolder(cr, ingresses);
   if (held) return `The Ingress ${held} already exists: remove it, or create the store without an Exposure`;
   return httpsOnly(cr);
@@ -422,8 +439,8 @@ export type CertList = Obj[] | 'missing' | 'denied' | null;
 export interface ExposureContext {
   /** The store, by name: in the create-store form it does not exist yet. */
   store: { name: string; namespace: string };
-  /** The cluster's IngressClasses; null when the user may not list them. */
-  classes: Obj[] | null;
+  /** The cluster's IngressClasses; null when the user may not list them; 'loading' until read; 'failed' when the read failed. */
+  classes: Obj[] | null | 'loading' | 'failed';
   k4all: K4allIngress;
   /** Every Ingress of the cluster; null when the user may not list them cluster-wide (no duplicate check). */
   allIngresses: Obj[] | null;
@@ -604,7 +621,7 @@ function tlsOptions(ctx: ExposureContext, current: Tls): { options: TlsOption[];
 
 /** The form's state: the choice with its defaults, and what is wrong with it. */
 export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureView {
-  const classes = classOptions(ctx.classes ?? []);
+  const classes = classOptions(Array.isArray(ctx.classes) ? ctx.classes : []);
   // Change: an untouched class is the Ingress's own, none included (the default class serves it then).
   const className =
     f.className ??
@@ -616,6 +633,10 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
     problems.className =
       ctx.classes === null
         ? 'Your role does not allow listing IngressClasses: ask for cairn-viewer'
+        : ctx.classes === 'loading'
+        ? 'Reading the IngressClasses…'
+        : ctx.classes === 'failed'
+        ? 'Cairn could not read the IngressClasses: it reads them again within a minute'
         : classes.length
         ? 'Choose the IngressClass whose controller serves the host'
         : 'No IngressClass on this cluster: an ingress controller must run before a store can be exposed';
@@ -667,13 +688,14 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
 /* ------------------------------------------------------- the Ingress */
 
 /**
- * Cairn's Exposure of the store: one rule for the host, path `/` Prefix,
- * to the store's Service on the port named `http` (so a port change on the
- * store keeps working). Owned by the store, so the garbage collector
- * removes it with the store. No `tls` section: https:// gets the
- * controller's own certificate (on ingress-nginx a `tls` entry would also
- * redirect http://, which breaks a PUT). Never a redirect. The user's extra
- * annotations go on top.
+ * Cairn's Exposure of the store: a rule for the host, path `/` Prefix, to
+ * the store's Service on the port named `http` (so a port change on the
+ * store keeps working), and with virtual-host style a second rule for
+ * `*.<host>`. Owned by the store, so the garbage collector removes it with
+ * the store. TLS: with the controller's certificate, no `tls` section;
+ * with an issuer, cert-manager's annotation and a `tls` entry naming the
+ * hosts, with the Secret `s3-<store>-tls`. Never a redirect, nothing that
+ * makes it TLS-only. The user's extra annotations go on top.
  */
 export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
   const name = store.metadata.name;
@@ -991,27 +1013,39 @@ function namesRookAdds(store: Obj): string[] {
   return [`${rgwServiceName(store.metadata.name)}.${store.metadata.namespace}.svc`, ...(advertised ? [String(advertised)] : [])];
 }
 
-/**
- * RGW refuses requests for the Exposure's host: the store's list is set and
- * names it nowhere, nor does Rook add it. An Exposure that serves any host
- * has none to list. The one test the store page's warning and the change
- * previews share.
- */
-function refuses(store: Obj, x: Exposure): boolean {
-  const names = dnsNamesOf(store);
-  return names.length > 0 && !!x.host && ![...names, ...namesRookAdds(store)].includes(x.host);
+/** Every host the Exposure serves the store on, each once; a wildcard is left out (RGW takes `<bucket>.<host>` from a listed host). */
+function exposureHosts(store: Obj, x: Exposure): string[] {
+  const svc = rgwServiceName(store.metadata.name);
+  return [...new Set(routes(x.ingress).filter(r => r.service === svc && r.host && !r.host.includes('*')).map(r => r.host))];
 }
 
 /**
- * The warning on an Exposure whose host RGW refuses: the store's
+ * The hosts of the Exposure that RGW refuses: the store's list is set and
+ * names them nowhere, nor does Rook add them. An Exposure that serves any
+ * host has none to list. The one test the store page's warning, "Add" and
+ * the change previews share.
+ */
+function refusedHosts(store: Obj, x: Exposure): string[] {
+  const names = dnsNamesOf(store);
+  if (!names.length) return [];
+  const accepted = [...names, ...namesRookAdds(store)];
+  return exposureHosts(store, x).filter(h => !accepted.includes(h));
+}
+
+/**
+ * The warning on an Exposure with a host RGW refuses: the store's
  * hosting.dnsNames is set and does not list it, as for an Ingress made by
- * hand after the list was set. Every kind of Exposure gets it; "Add" lists
- * the host (addHostStep). Null while RGW accepts the host: no list, or
- * listed.
+ * hand after the list was set. Every host of every kind of Exposure counts;
+ * "Add" lists the missing ones (addHostStep). Null while RGW accepts every
+ * host: no list, or all listed.
  */
 export function refusedHostWarning(store: Obj, x: Exposure): string | null {
-  if (!refuses(store, x)) return null;
-  return `RGW refuses requests for ${x.host}: the hosting.dnsNames of ${store.metadata.name} is set and does not list it, and RGW accepts only the hosts listed there. Clients on ${x.host} get errors until it is listed.`;
+  const hosts = refusedHosts(store, x);
+  if (!hosts.length) return null;
+  const one = hosts.length === 1;
+  return `RGW refuses requests for ${words(hosts)}: the hosting.dnsNames of ${store.metadata.name} is set and does not list ${
+    one ? 'it' : 'them'
+  }, and RGW accepts only the hosts listed there. Clients on ${words(hosts)} get errors until ${one ? 'it is' : 'they are'} listed.`;
 }
 
 /**
@@ -1021,8 +1055,7 @@ export function refusedHostWarning(store: Obj, x: Exposure): string | null {
  * `remove` takes a host out, and Cairn's in-cluster names too once nothing
  * else is left. Both: the new host takes the old one's place. Every other
  * entry is kept, in its order, and the advertised endpoint is never touched
- * (ADR-0001). Virtual-host style uses it, and so does adding a host
- * missing from a list that is set.
+ * (ADR-0001). For virtual-host style, and the create-store form.
  */
 export function dnsNamesUpdate(store: Obj, change: { add?: string; remove?: string }): Obj | null {
   const before = dnsNamesOf(store);
@@ -1034,6 +1067,11 @@ export function dnsNamesUpdate(store: Obj, change: { add?: string; remove?: stri
     for (const n of cluster) if (!names.includes(n)) names.push(n);
   } else if (names.every(n => cluster.includes(n))) names = [];
   if (names.length === before.length && names.every((n, i) => n === before[i])) return null;
+  return withDnsNames(store, names);
+}
+
+/** A copy of the store with `names` as its accepted host names (none: the list goes); every other field of spec.hosting is kept. */
+function withDnsNames(store: Obj, names: string[]): Obj {
   const after: Obj = JSON.parse(JSON.stringify(store));
   const hosting = { ...(after.spec.hosting ?? {}) };
   if (names.length) hosting.dnsNames = names;
@@ -1062,9 +1100,7 @@ export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: 
   const old = before ? dnsNamesOf(before) : [];
   const cluster = inClusterNames(after).filter(c => names.includes(c) && !old.includes(c));
   const added = namesRookAdds(after).filter(x => !names.includes(x));
-  const refused = storeExposures(after, ingresses ?? [])
-    .filter(x => refuses(after, x))
-    .map(x => `${x.host} (Ingress ${x.ingress.metadata.name})`);
+  const refused = storeExposures(after, ingresses ?? []).flatMap(x => refusedHosts(after, x).map(h => `${h} (Ingress ${x.ingress.metadata.name})`));
   return [
     before && `Every change to hosting.dnsNames restarts the gateways of ${n}: Rook passes the names to RGW as an argument. Requests in flight while a gateway restarts fail.`,
     names.length
@@ -1180,9 +1216,7 @@ function inRow(store: Obj, ingress: ExposureStep, st: ExposureStep | null, store
     `Applied: ${storeFirst ? change : ingressText}.`,
     `Not applied: ${storeFirst ? ingressText : change}.`,
     refused
-      ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish${
-          ingress.after && readVirtualHost(ingress.after) ? `: Change the Exposure ${name} again, with no edit, and only the store's preview follows` : ''
-        }.`
+      ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish: the store page warns on the Exposure ${name} and offers Add.`
       : served && `${n} keeps answering on ${served}.`,
     storeFirst
       ? `${ingress.op === 'create' ? `Expose ${n}` : `Change the Exposure ${name}`} again to finish: the names are listed already, so only the Ingress's preview follows.`
@@ -1213,17 +1247,16 @@ export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] 
 /**
  * The previews of Change: the Ingress (exposureUpdate) and, when
  * virtual-host style turns on or off or its host changes, the store's
- * accepted host names. No step when nothing changes.
+ * accepted host names. No step when the Ingress does not change: a host
+ * that a set list lacks is listed by "Add" on the store page (addHostStep).
  */
 export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const after = exposureUpdate(x, choice);
-  let was = x.virtualHost ? x.host : null;
+  if (!updatePatch(x.ingress, after).length) return { steps: [], stopped: null };
+  const was = x.virtualHost ? x.host : null;
   const will = choice.virtualHost ?? x.virtualHost ? choice.host || x.host : null;
-  // The option stays on but a set list lacks its host (a host change whose store preview was not applied): Change lists it.
-  const listed = dnsNamesOf(store);
-  if (was && was === will && listed.length && !listed.includes(was)) was = null;
-  const st = storeStep(store, was, will, ingresses, { before: x.ingress, after });
-  if (!updatePatch(x.ingress, after).length) return { steps: st ? [st] : [], stopped: null };
+  // The option on before and after: a host change replaces the old host in a set list; an unset list stays unset (only turning the option on sets it).
+  const st = was && will && !dnsNamesOf(store).length ? null : storeStep(store, was, will, ingresses, { before: x.ingress, after });
   const ingress: ExposureStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(store, x, choice) };
   return inRow(store, ingress, st, !!will && !was);
 }
@@ -1235,23 +1268,28 @@ export function removePlan(store: Obj, x: Exposure, ingresses: Obj[] | null): Ex
 }
 
 /**
- * The preview of "Add" on an Exposure whose host RGW refuses: the store's
- * hosting.dnsNames gains the host, with the Service's in-cluster names
- * (dnsNamesUpdate). Null unless RGW refuses the host on the store as read
- * now: listed meanwhile, or the list no longer set (adding would set it,
- * and RGW would refuse every other host). `ingresses`: the store's
- * namespace, for the hosts RGW still refuses afterwards.
+ * The preview of "Add" on an Exposure with a host RGW refuses: the store's
+ * hosting.dnsNames gains the Exposure's hosts it lacks, after every entry
+ * listed, and nothing else (the list is set already: Add does not widen
+ * what RGW accepts beyond them). Null unless RGW refuses a host on the
+ * store as read now: listed meanwhile, or the list no longer set (adding
+ * would set it, and RGW would refuse every other host). `ingresses`: the
+ * store's namespace, for the hosts RGW still refuses afterwards.
  */
 export function addHostStep(store: Obj, x: Exposure, ingresses: Obj[] | null): ExposureStep | null {
-  const after = refuses(store, x) ? dnsNamesUpdate(store, { add: x.host }) : null;
-  if (!after) return null;
+  const missing = refusedHosts(store, x);
+  if (!missing.length) return null;
+  const after = withDnsNames(store, [...dnsNamesOf(store), ...missing]);
+  const one = missing.length === 1;
   return {
     target: 'store',
     op: 'update',
     before: store,
     after,
     consequences: [
-      `${x.host}, the host of the Ingress ${x.ingress.metadata.name}, joins the list: once the gateways restart, RGW accepts requests for it.`,
+      `${words(missing)}, the host${one ? '' : 's'} of the Ingress ${x.ingress.metadata.name}, join${one ? 's' : ''} the list: once the gateways restart, RGW accepts requests for ${
+        one ? 'it' : 'them'
+      }.`,
       ...dnsNamesConsequences(store, after, ingresses),
     ],
   };

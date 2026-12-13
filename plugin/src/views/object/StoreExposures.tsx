@@ -3,18 +3,30 @@
  * (Cairn's, made by hand, shared) with its kind, Exposed endpoints and
  * certificate (the state of cert-manager's Certificate for an issuer),
  * virtual-host style buckets, Change and Remove on those Cairn may edit, the stale nip.io host warning
- * with "Update host", the warning on a host RGW refuses (the store's hosting.dnsNames is set
- * and does not list it) with "Add" on every kind, and Expose while Cairn has not exposed the store.
+ * with "Update host", the warning on hosts RGW refuses (the store's hosting.dnsNames is set
+ * and does not list them) with "Add" on every kind, and Expose while the store owns no Ingress.
  * The decisions are in src/model/exposure.ts.
  */
 
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
+import { errorText } from '../../api/client';
 import { addAcceptedHost, ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
-import { useKube } from '../../api/kube';
+import { readItems, useKube } from '../../api/kube';
 import { rookAttrs, useCan } from '../../api/permissions';
-import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, refusedHostWarning, staleHost, storeExposures } from '../../model/exposure';
+import {
+  certificateState,
+  CertList,
+  exposeBlocker,
+  Exposure,
+  ExposureKind,
+  K4allIngress,
+  ownedIngress,
+  refusedHostWarning,
+  staleHost,
+  storeExposures,
+} from '../../model/exposure';
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
 import { Mark } from '../../ui/Mark';
@@ -36,7 +48,7 @@ const KIND_TEXT: Record<ExposureKind, string> = {
   shared: 'Shared with other Services: read-only',
 };
 
-/** The store's Exposures, and Expose while Cairn has not exposed it. */
+/** The store's Exposures, and Expose while the store owns no Ingress. */
 export function StoreExposures({ store, deleting }: { store: Obj; deleting: boolean }) {
   const kube = useKube();
   const t = useTokens();
@@ -48,11 +60,21 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   // Add, and Remove of an Exposure with virtual-host style, change the store's accepted host names.
   const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
   const list = kube.ingresses;
-  const exposures = list.loaded && !list.forbidden ? storeExposures(store, list.items) : [];
+  const items = readItems(list);
+  const exposures = items ? storeExposures(store, items) : [];
   // cert-manager's Certificates, read only while an Exposure has an issuer.
   const certificates = useCertificates(ns, exposures.some(x => x.tls.mode === 'issuer'));
   if (list.forbidden) return <Box sx={{ color: t.basaltMuted }}>Unknown: your role does not allow listing Ingresses in {ns}</Box>;
   if (!list.loaded) return <Box sx={{ color: t.basaltMuted }}>Reading Ingresses…</Box>;
+  // An error is not "no Ingress": nothing is shown as exposed, and Expose is not offered.
+  if (!items)
+    return (
+      <Box sx={{ color: t.basaltMuted }}>
+        Unknown: Cairn could not read the Ingresses of {ns}: {errorText(list.error)}
+      </Box>
+    );
+  // Expose only while the store owns no Ingress, whatever it routes to (a shared one included).
+  const owned = ownedIngress(store, items);
   const why = (ok: boolean, verb: string) =>
     deleting ? 'Rook is deleting it' : ok ? null : `Your role does not allow ${verb} Ingresses in ${ns}: it takes cairn-admin there`;
   const addReason = deleting
@@ -68,7 +90,7 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           store={store}
           x={x}
           k4all={k4all}
-          ingresses={list.items}
+          ingresses={items}
           certificates={certificates}
           changeReason={why(canPatch, 'changing')}
           addReason={addReason}
@@ -81,14 +103,19 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           }
         />
       ))}
-      {!exposures.some(x => x.kind === 'cairn') && (
+      {!owned && (
         <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap' }}>
           <Box component="span" sx={{ color: t.basaltMuted }}>
             Cairn has not exposed it
           </Box>
-          <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={why(canCreate, 'creating') ?? exposeBlocker(store, list.items)} sx={BAND_ACTION}>
+          <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={why(canCreate, 'creating') ?? exposeBlocker(store, items)} sx={BAND_ACTION}>
             Expose
           </Action>
+        </Box>
+      )}
+      {owned && !exposures.some(x => x.ingress.metadata.name === owned.metadata.name) && (
+        <Box sx={{ color: t.basaltMuted }}>
+          The Ingress {owned.metadata.name}, which {store.metadata.name} owns, no longer routes to the store: it is no Exposure. Expose is offered again once it is removed.
         </Box>
       )}
     </Box>
