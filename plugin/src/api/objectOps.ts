@@ -37,8 +37,8 @@ const after = (refresh?: () => void, onDone?: (result: unknown) => void) => (res
   onDone?.(result);
 };
 
-/** `onDone` gets the created store as the API server answers it, with its uid. */
-export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (created: unknown) => void } = {}): Promise<boolean> {
+/** `onDone` gets the created store as the API server answers it, with its uid. `consequences`: more lines for the preview. */
+export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (created: unknown) => void; consequences?: string[] } = {}): Promise<boolean> {
   const gw = cr.spec?.gateway ?? {};
   const n = cr.metadata.name;
   return previewChange({
@@ -55,6 +55,7 @@ export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (create
       cr.spec?.preservePoolsOnDelete
         ? 'Deleting the resource later keeps the pools and their objects.'
         : 'Deleting the resource later deletes its pools and every object in them.',
+      ...(o.consequences ?? []),
     ],
     onDone: after(o.refresh, o.onDone),
   });

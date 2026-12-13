@@ -2,7 +2,7 @@
  * The Exposed endpoint on the store band: every Exposure of the store
  * (Cairn's, made by hand, shared) with its kind, Exposed endpoints and
  * certificate (the state of cert-manager's Certificate for an issuer),
- * Change and Remove on those Cairn may edit, the stale nip.io host warning
+ * virtual-host style buckets, Change and Remove on those Cairn may edit, the stale nip.io host warning
  * with "Update host", and Expose while Cairn has not exposed the store.
  * The decisions are in src/model/exposure.ts.
  */
@@ -12,7 +12,7 @@ import Box from '@mui/material/Box';
 import React from 'react';
 import { ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
-import { useCan } from '../../api/permissions';
+import { rookAttrs, useCan } from '../../api/permissions';
 import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, staleHost, storeExposures } from '../../model/exposure';
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
@@ -44,6 +44,8 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const canCreate = useCan(ingressAttrs('create', ns));
   const canPatch = useCan(ingressAttrs('patch', ns));
   const canDelete = useCan(ingressAttrs('delete', ns));
+  // Remove of an Exposure with virtual-host style also changes the store's accepted host names.
+  const canPatchStore = useCan(rookAttrs('patch', 'cephobjectstores', ns));
   const list = kube.ingresses;
   const exposures = list.loaded && !list.forbidden ? storeExposures(store, list.items) : [];
   // cert-manager's Certificates, read only while an Exposure has an issuer.
@@ -60,9 +62,15 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
           store={store}
           x={x}
           k4all={k4all}
+          ingresses={list.items}
           certificates={certificates}
           changeReason={why(canPatch, 'changing')}
-          removeReason={why(canDelete, 'deleting')}
+          removeReason={
+            why(canDelete, 'deleting') ??
+            (x.virtualHost && !canPatchStore
+              ? `Your role does not allow changing object stores in ${ns}: removing an Exposure with virtual-host style also changes the store's accepted host names, which takes cairn-editor`
+              : null)
+          }
         />
       ))}
       {!exposures.some(x => x.kind === 'cairn') && (
@@ -83,6 +91,7 @@ function ExposureRow({
   store,
   x,
   k4all,
+  ingresses,
   certificates,
   changeReason,
   removeReason,
@@ -90,6 +99,8 @@ function ExposureRow({
   store: Obj;
   x: Exposure;
   k4all: K4allIngress;
+  /** The Ingresses of the store's namespace, for the hosts RGW refuses after Remove. */
+  ingresses: Obj[];
   certificates: CertList;
   changeReason: string | null;
   removeReason: string | null;
@@ -106,13 +117,14 @@ function ExposureRow({
         <span>
           {KIND_TEXT[x.kind]}, Ingress {x.ingress.metadata.name}
           {x.className ? `, class ${x.className}` : ''}
+          {x.virtualHost ? `, buckets also as <bucket>.${x.host}` : ''}
         </span>
         {editable && (
           <>
             <Action icon="mdi:pencil-outline" onClick={() => openChangeExposure(store, x)} reason={changeReason} sx={BAND_ACTION}>
               Change
             </Action>
-            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x)} reason={removeReason} sx={BAND_ACTION}>
+            <Action icon="mdi:delete-outline" onClick={() => removeExposure(store, x, ingresses)} reason={removeReason} sx={BAND_ACTION}>
               Remove
             </Action>
           </>

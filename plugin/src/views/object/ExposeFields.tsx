@@ -1,7 +1,7 @@
 /*
- * The Expose fields: the IngressClass, the host, the TLS certificate and
- * the extra annotations of an object store's Exposure, with the warnings
- * and notes the model returns. Controlled and
+ * The Expose fields: the IngressClass, the host, the TLS certificate,
+ * virtual-host style buckets and the extra annotations of an object store's
+ * Exposure, with the problems, warnings and notes the model returns. Controlled and
  * without reads of its own: the dialog around it keeps the form and the
  * cluster context (src/api/exposureOps.ts useExposureContext), so the same
  * fields serve the Expose dialog, the Change dialog and the create-store
@@ -13,16 +13,17 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import IconButton from '@mui/material/IconButton';
 import React from 'react';
-import { AnnotationRow, ExposureForm, ExposureView, tlsKey } from '../../model/exposure';
+import { AnnotationRow, DOTTED_BUCKETS_NOTE, ExposureForm, ExposureView, tlsKey } from '../../model/exposure';
 import { Notice } from '../../ui/kit';
 import { useTokens } from '../../ui/useTokens';
-import { Choice, Field, Row } from '../cephfs/formkit';
+import { Check, Choice, Field, Row } from '../cephfs/formkit';
 
 export function ExposeFields({
   form,
   view,
   onChange,
   showProblems,
+  virtualHostReason,
 }: {
   form: ExposureForm;
   /** exposureView(form, context), computed by the owner, which submits view.choice. */
@@ -30,6 +31,8 @@ export function ExposeFields({
   onChange: (f: ExposureForm) => void;
   /** Show every problem (after a first submit); before, only those of a typed host. */
   showProblems: boolean;
+  /** Why the virtual-host option cannot be changed (an access review on the store), or null. */
+  virtualHostReason?: string | null;
 }) {
   const t = useTokens();
   const { choice, problems } = view;
@@ -88,7 +91,19 @@ export function ExposeFields({
             </span>
           ),
         }))}
+        problem={problems.tls}
         help={view.tlsHelp}
+      />
+      <Check
+        label="Virtual-host style buckets"
+        name="exposure-virtual-host"
+        checked={choice.virtualHost}
+        onChange={virtualHost => onChange({ ...form, virtualHost })}
+        disabled={!!virtualHostReason}
+        help={
+          virtualHostReason ??
+          `Buckets also answer as <bucket>.${choice.host || '<host>'}: a second rule for *.<host> on the Ingress, and the host with the Service's in-cluster names in the store's accepted host names (hosting.dnsNames). RGW then refuses hosts not listed, and every change to that list restarts the gateways. ${DOTTED_BUCKETS_NOTE}`
+        }
       />
       {view.warnings.map(w => (
         <Notice key={w} tone="warn">

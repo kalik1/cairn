@@ -375,3 +375,42 @@ export const CERT_FAILED: Obj = shimmed({
   lastFailureTime: '2026-12-13T10:05:00Z',
   failedIssuanceAttempts: 1,
 });
+
+/*
+ * Virtual-host style buckets. Shaped by hand after Rook 1.21.2's
+ * CephObjectStore CRD (spec.hosting: advertiseEndpoint {dnsName, port,
+ * useTls}, dnsNames).
+ */
+
+/* The names Cairn lists for test-store's Exposure: the host, then the Service's in-cluster names. */
+export const VHOST_NAMES = [
+  's3-test-store.192.0.2.10.nip.io',
+  'rook-ceph-rgw-test-store',
+  'rook-ceph-rgw-test-store.rook-ceph',
+  'rook-ceph-rgw-test-store.rook-ceph.svc.cluster.local',
+];
+
+/* test-store with virtual-host style on: Cairn's names in hosting.dnsNames, and an entry of the user's. */
+export const VHOST_STORE: Obj = {
+  ...STORE,
+  metadata: { ...STORE.metadata, resourceVersion: '502' },
+  spec: { ...STORE.spec, hosting: { dnsNames: [...VHOST_NAMES, 's3.example.org'] } },
+};
+
+/* test-store with an advertised endpoint set by hand (Cairn never sets one, ADR-0001), and no dnsNames. */
+export const ADVERTISED_STORE: Obj = {
+  ...STORE,
+  spec: { ...STORE.spec, hosting: { advertiseEndpoint: { dnsName: 's3.example.org', port: 443, useTls: true } } },
+};
+
+/* Cairn's Exposure of test-store with virtual-host style: a second rule for *.<host> to the same backend. */
+export const VHOST_INGRESS: Obj = {
+  ...CAIRN_INGRESS,
+  spec: {
+    ingressClassName: 'traefik',
+    rules: [
+      rule('s3-test-store.192.0.2.10.nip.io', 'rook-ceph-rgw-test-store', { name: 'http' }),
+      rule('*.s3-test-store.192.0.2.10.nip.io', 'rook-ceph-rgw-test-store', { name: 'http' }),
+    ],
+  },
+};
