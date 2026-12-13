@@ -231,7 +231,7 @@ function ExposedEndpoint({ store, deleting }: { store: Obj; deleting: boolean })
   return (
     <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap' }}>
       <Box component="span" sx={{ color: t.basaltMuted }}>
-        None: reachable only inside the cluster
+        Cairn has not exposed it
       </Box>
       <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={reason} sx={BAND_ACTION}>
         Expose

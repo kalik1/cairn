@@ -49,7 +49,7 @@ export function ExposeFields({
               </span>
             ),
           }))}
-          problem={showProblems ? problems.className : null}
+          problem={showProblems || !view.classes.length ? problems.className : null}
           help="The ingress controller that serves the host"
         />
         <Field
