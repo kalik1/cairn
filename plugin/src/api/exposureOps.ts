@@ -6,11 +6,14 @@
  * Ingresses of the Rook namespace are watched (useKube), so the store band
  * shows a new Exposure without a refresh. The create-store form chains the
  * store's preview and the Exposure's (createStoreWithExposure).
+ * cert-manager's issuers and Certificates are polled, and only once
+ * discovery says the cert-manager.io group is served: without cert-manager
+ * nothing is read and only the controller's certificate is offered.
  */
 
 import React from 'react';
-import { cleanForDiff } from '../model/diff';
 import {
+  CertList,
   changeConsequences,
   exposeConsequences,
   Exposure,
@@ -22,11 +25,13 @@ import {
   k4allIngress,
   removeConsequences,
 } from '../model/exposure';
-import { jsonPatch } from '../model/patch';
+import { updatePatch } from '../model/patch';
 import { Obj } from '../model/types';
 import { previewChange } from '../ui/ChangeDialog';
 import { confirm } from '../ui/dialogs';
+import { currentCluster, kreq } from './client';
 import { useK4all } from './k4all';
+import { GetState, useKGet } from './k8sOps';
 import { useAllIngresses, useKube } from './kube';
 import { createStore } from './objectOps';
 import { Attrs, useCanState } from './permissions';
@@ -34,12 +39,76 @@ import { Attrs, useCanState } from './permissions';
 /** An access review on Ingresses; without a namespace, cluster-wide. */
 export const ingressAttrs = (verb: string, namespace?: string): Attrs => ({ verb, group: 'networking.k8s.io', resource: 'ingresses', namespace });
 
+/* ------------------------------------------------------- cert-manager */
+
+const CERT_MANAGER = '/apis/cert-manager.io';
+const served = new Map<string, boolean>();
+
+/**
+ * Whether cert-manager runs the current cluster: discovery serves its API
+ * group (200) or not (404). Only those answers are kept for the session;
+ * any other (403, a timeout) is unknown (null), asked again next time.
+ */
+async function certManagerServed(): Promise<boolean | null> {
+  const cluster = currentCluster();
+  const known = served.get(cluster);
+  if (known !== undefined) return known;
+  const on = await kreq(CERT_MANAGER).then(
+    () => true,
+    (e: any) => (e?.status === 404 ? false : null)
+  );
+  if (on !== null) served.set(cluster, on);
+  return on;
+}
+
+/** Whether the cert-manager.io group is served; null until discovery answers, or when it cannot tell. */
+function useCertManagerServed(): boolean | null {
+  const [on, setOn] = React.useState<boolean | null>(null);
+  const cluster = currentCluster();
+  React.useEffect(() => {
+    let alive = true;
+    certManagerServed().then(v => alive && setOn(v));
+    return () => {
+      alive = false;
+    };
+  }, [cluster]);
+  return on;
+}
+
+/** A polled cert-manager list as the model takes it. */
+function certList(on: boolean | null, s: GetState): CertList {
+  if (on === false || s.missing) return 'missing';
+  if (!on || !s.loaded) return null;
+  if (s.forbidden) return 'denied';
+  return s.error ? null : ((s.data?.items ?? []) as Obj[]);
+}
+
+const certPath = (resource: string, namespace?: string) =>
+  `${CERT_MANAGER}/v1${namespace ? `/namespaces/${encodeURIComponent(namespace)}` : ''}/${resource}`;
+
+/** cert-manager's ClusterIssuers and the Issuers of a namespace, every minute; nothing is read without cert-manager. */
+export function useIssuers(namespace: string): { clusterIssuers: CertList; issuers: CertList } {
+  const on = useCertManagerServed();
+  const ci = useKGet(on && namespace ? certPath('clusterissuers') : null, 60000);
+  const ni = useKGet(on && namespace ? certPath('issuers', namespace) : null, 60000);
+  return React.useMemo(() => ({ clusterIssuers: certList(on, ci), issuers: certList(on, ni) }), [on, ci, ni]);
+}
+
+/** cert-manager's Certificates of a namespace, every 15 s while `enabled`, for the certificate state of Exposures. */
+export function useCertificates(namespace: string, enabled: boolean): CertList {
+  const on = useCertManagerServed();
+  const s = useKGet(on && enabled ? certPath('certificates', namespace) : null, 15000);
+  return React.useMemo(() => certList(on, s), [on, s]);
+}
+
+/* -------------------------------------------------------- the context */
+
 /**
  * What the Expose fields know about the cluster: its IngressClasses, k4all's
- * ingress address and class, and every Ingress for the duplicate-host
- * check. The cluster-wide list runs only for a user allowed to list
- * Ingresses cluster-wide; without it there is no duplicate check, and on
- * k4all no address (the host starts empty).
+ * ingress address and class, every Ingress for the duplicate-host check,
+ * and cert-manager's issuers for the TLS choice. The cluster-wide list runs
+ * only for a user allowed to list Ingresses cluster-wide; without it there
+ * is no duplicate check, and on k4all no address (the host starts empty).
  */
 export function useExposureContext(store: { name: string; namespace: string }): ExposureContext {
   const kube = useKube();
@@ -49,9 +118,10 @@ export function useExposureContext(store: { name: string; namespace: string }): 
   const allIngresses = listAll && all.loaded && !all.error ? all.items : null;
   const classes = kube.ingressClasses.forbidden ? null : kube.ingressClasses.items;
   const k4allIng = React.useMemo(() => k4allIngress({ k4all, ingresses: allIngresses ?? [] }), [k4all, allIngresses]);
+  const { clusterIssuers, issuers } = useIssuers(store.namespace);
   return React.useMemo(
-    () => ({ store: { name: store.name, namespace: store.namespace }, classes, k4all: k4allIng, allIngresses }),
-    [store.name, store.namespace, classes, k4allIng, allIngresses]
+    () => ({ store: { name: store.name, namespace: store.namespace }, classes, k4all: k4allIng, allIngresses, clusterIssuers, issuers }),
+    [store.name, store.namespace, classes, k4allIng, allIngresses, clusterIssuers, issuers]
   );
 }
 
@@ -93,7 +163,7 @@ const asIngress = (ing: Obj): Obj => ({ ...ing, apiVersion: ing.apiVersion ?? 'n
 export async function changeExposure(store: Obj, x: Exposure, choice: ExposureChoice): Promise<boolean | 'unchanged'> {
   const before = asIngress(x.ingress);
   const after = exposureUpdate({ ...x, ingress: before }, choice);
-  if (!jsonPatch(cleanForDiff(before), cleanForDiff(after)).length) return 'unchanged';
+  if (!updatePatch(before, after).length) return 'unchanged';
   return previewChange({
     title: `Change the Exposure ${before.metadata.name}`,
     op: 'update',

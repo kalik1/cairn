@@ -1,5 +1,5 @@
-import { cleanForDiff } from './diff';
 import {
+  certificateState,
   changeConsequences,
   changeForm,
   exposeBlocker,
@@ -22,6 +22,10 @@ import {
 import {
   ARGO_INGRESS,
   CAIRN_INGRESS,
+  CERT_FAILED,
+  CERT_READY,
+  CERT_WAITING,
+  CLUSTER_ISSUERS,
   CREATED_STORE,
   HAND_MADE_INGRESS,
   HEADLAMP_INGRESS,
@@ -29,12 +33,14 @@ import {
   K4ALL_CLASSES,
   K4ALL_INGRESSES,
   NGINX_CLASSES,
+  NOT_READY_ISSUER,
   OTHER_STORE_INGRESS,
   SHARED_INGRESS,
   STORE,
+  STORE_NS_ISSUER,
 } from './exposure.fixtures';
 import { DEFAULT_STORE_FORM, objectStoreCR } from './object';
-import { jsonPatch } from './patch';
+import { updatePatch } from './patch';
 import { Obj } from './types';
 
 const TEST_STORE = { name: 'test-store', namespace: 'rook-ceph' };
@@ -187,6 +193,63 @@ describe('warnings and notes of the Expose form', () => {
   });
 });
 
+/* An Issuer of another namespace: the store's Exposure cannot use it. */
+const APPS_ISSUER = { ...STORE_NS_ISSUER, metadata: { ...STORE_NS_ISSUER.metadata, name: 'apps-selfsigned', namespace: 'apps' } };
+
+/* The Expose dialog on k4all with cert-manager installed. */
+const withCertManager = (over: Partial<ExposureContext> = {}) => onK4all({ clusterIssuers: CLUSTER_ISSUERS, issuers: [STORE_NS_ISSUER, APPS_ISSUER], ...over });
+
+describe('the TLS choice of the Expose form', () => {
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+
+  it("offers only the controller's certificate when cert-manager is not served, and nothing breaks", () => {
+    for (const ctx of [onK4all(), onK4all({ clusterIssuers: 'missing', issuers: 'missing' })]) {
+      const v = exposureView(NEW_EXPOSURE, ctx);
+      expect(v.tls.map(o => o.label)).toEqual(["Controller's certificate"]);
+      expect(v.choice.tls).toEqual({ mode: 'controller' });
+      expect(v.problems).toEqual({});
+    }
+    expect(exposureView(NEW_EXPOSURE, onK4all({ clusterIssuers: 'missing', issuers: 'missing' })).tlsHelp).toMatch(/cert-manager is not installed/);
+  });
+
+  it("lists the controller's certificate, the Ready ClusterIssuers and the Issuers of the store's namespace, and starts on the controller's", () => {
+    const v = exposureView(NEW_EXPOSURE, withCertManager());
+    expect(v.tls.map(o => [o.label, o.detail])).toEqual([
+      ["Controller's certificate", null],
+      ['ClusterIssuer lab-ca', 'CA'],
+      ['ClusterIssuer lab-selfsigned', 'self-signed'],
+      ['ClusterIssuer letsencrypt-dns', 'ACME, DNS-01'],
+      ['ClusterIssuer letsencrypt-http', 'ACME, HTTP-01'],
+      ['Issuer storage-selfsigned', 'self-signed'],
+    ]);
+    expect(v.choice.tls).toEqual({ mode: 'controller' });
+    expect(v.tlsHelp).toMatch(/not Ready.*broken-ca/);
+  });
+
+  it('tells ACME issuers, and those with a DNS-01 solver, from the others', () => {
+    const v = exposureView(NEW_EXPOSURE, withCertManager());
+    const facts = (name: string) => v.tls.find(o => o.tls.mode === 'issuer' && o.tls.issuer.name === name);
+    expect(facts('letsencrypt-dns')).toMatchObject({ acme: true, dns01: true });
+    expect(facts('letsencrypt-http')).toMatchObject({ acme: true, dns01: false });
+    expect(facts('lab-ca')).toMatchObject({ acme: false, dns01: false });
+  });
+
+  it('keeps the issuer the user picked', () => {
+    expect(exposureView({ ...NEW_EXPOSURE, tls: lca }, withCertManager()).choice.tls).toEqual(lca);
+  });
+
+  it('offers the Issuers when the role may not list ClusterIssuers, and says so', () => {
+    const v = exposureView(NEW_EXPOSURE, withCertManager({ clusterIssuers: 'denied' }));
+    expect(v.tls.map(o => o.label)).toEqual(["Controller's certificate", 'Issuer storage-selfsigned']);
+    expect(v.tlsHelp).toMatch(/role does not allow listing ClusterIssuers/);
+  });
+
+  it('says why no issuer is offered', () => {
+    expect(exposureView(NEW_EXPOSURE, withCertManager({ clusterIssuers: 'denied', issuers: 'denied' })).tlsHelp).toMatch(/role does not allow/);
+    expect(exposureView(NEW_EXPOSURE, withCertManager({ clusterIssuers: [NOT_READY_ISSUER], issuers: [] })).tlsHelp).toMatch(/no Ready issuer/i);
+  });
+});
+
 describe('the Ingress Expose creates', () => {
   it('is s3-<store> in the store namespace, owned by the store, routing the host to the http port of its Service', () => {
     const { choice } = exposureView(NEW_EXPOSURE, onK4all());
@@ -214,6 +277,87 @@ describe('the Ingress Expose creates', () => {
     const ing = exposureIngress(STORE, exposureView({ className: 'nginx', host: 's3.example.org' }, onK4all()).choice);
     expect(ing.spec.ingressClassName).toBe('nginx');
     expect(ing.spec.rules.map((r: any) => r.host)).toEqual(['s3.example.org']);
+  });
+});
+
+describe('an ACME issuer for a nip.io host on a private address', () => {
+  const acme = (name: string) => ({ mode: 'issuer', issuer: { kind: 'ClusterIssuer', name } } as const);
+  const warnings = (host: string | null, tls: ExposureForm['tls'], ctx = withCertManager()) => exposureView({ ...NEW_EXPOSURE, host, tls }, ctx).warnings;
+  /* k4all on a LAN: the dashboard host carries a private address. */
+  const lanHeadlamp = { ...HEADLAMP_INGRESS, metadata: { ...HEADLAMP_INGRESS.metadata, annotations: { 'k4all.magesgate.com/dashboard-host': 'dashboard.10.0.0.5.nip.io' } } };
+
+  it('raises a warning: the ACME server cannot check the name, over HTTP-01 or DNS-01', () => {
+    expect(warnings('s3-test-store.192.168.1.20.nip.io', acme('letsencrypt-http'))).toEqual([expect.stringMatching(/letsencrypt-http is an ACME issuer.*192\.168\.1\.20.*private/)]);
+    expect(warnings('s3-test-store.10.0.0.5.nip.io', acme('letsencrypt-dns'))).toEqual([expect.stringMatching(/letsencrypt-dns is an ACME issuer/)]);
+    expect(warnings('s3-test-store.172.20.0.9.nip.io', acme('letsencrypt-http'))).toHaveLength(1);
+  });
+
+  it("warns for k4all's prefilled host on a LAN address", () => {
+    const ctx = withCertManager({ k4all: k4allIngress({ k4all: true, ingresses: [lanHeadlamp] }) });
+    expect(exposureView({ ...NEW_EXPOSURE, tls: acme('letsencrypt-http') }, ctx).choice.host).toBe('s3-test-store.10.0.0.5.nip.io');
+    expect(warnings(null, acme('letsencrypt-http'), ctx)).toHaveLength(1);
+  });
+
+  it('stays quiet for a public address, a name of your own, or an issuer that is not ACME', () => {
+    expect(warnings('s3-test-store.192.0.2.10.nip.io', acme('letsencrypt-http'))).toEqual([]);
+    expect(warnings('s3.example.org', acme('letsencrypt-http'))).toEqual([]);
+    expect(warnings('s3-test-store.192.168.1.20.nip.io', acme('lab-ca'))).toEqual([]);
+    expect(warnings('s3-test-store.192.168.1.20.nip.io', { mode: 'controller' })).toEqual([]);
+  });
+});
+
+describe('an ingress-nginx class with a TLS section', () => {
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  const SSL_REDIRECT = 'nginx.ingress.kubernetes.io/ssl-redirect';
+  const warnings = (f: Partial<ExposureForm>) => exposureView({ ...NEW_EXPOSURE, host: 's3.example.org', ...f }, withCertManager()).warnings;
+
+  it('warns that the controller redirects http:// to https://, and names the annotation that stops it', () => {
+    expect(warnings({ className: 'nginx', tls: lca })).toEqual([expect.stringMatching(/redirects http:\/\/.*nginx\.ingress\.kubernetes\.io\/ssl-redirect/)]);
+  });
+
+  it('stays quiet once the annotation says "false", on Traefik, and without a TLS section', () => {
+    expect(warnings({ className: 'nginx', tls: lca, annotations: [{ key: SSL_REDIRECT, value: 'false' }] })).toEqual([]);
+    expect(warnings({ className: 'traefik', tls: lca })).toEqual([]);
+    expect(warnings({ className: 'nginx', tls: { mode: 'controller' } })).toEqual([]);
+  });
+});
+
+describe('the Ingress Expose creates with an issuer', () => {
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  const choiceOf = (f: Partial<ExposureForm>) => exposureView({ ...NEW_EXPOSURE, ...f }, withCertManager()).choice;
+
+  it("carries cert-manager's annotation and a TLS section with the host and the Secret s3-<store>-tls, and nothing that makes it TLS-only or redirects", () => {
+    const ing = exposureIngress(STORE, choiceOf({ tls: lca }));
+    expect(ing.metadata.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'lab-ca' });
+    expect(ing.spec.tls).toEqual([{ hosts: ['s3-test-store.192.0.2.10.nip.io'], secretName: 's3-test-store-tls' }]);
+    expect(ing.spec.rules).toEqual(exposureIngress(STORE, choiceOf({})).spec.rules);
+  });
+
+  it("names an Issuer of the store's namespace with its own annotation", () => {
+    const ing = exposureIngress(STORE, choiceOf({ tls: { mode: 'issuer', issuer: { kind: 'Issuer', name: 'storage-selfsigned' } } }));
+    expect(ing.metadata.annotations).toEqual({ 'cert-manager.io/issuer': 'storage-selfsigned' });
+    expect(ing.spec.tls).toHaveLength(1);
+  });
+
+  it("has no TLS section and no annotation with the controller's certificate", () => {
+    const ing = exposureIngress(STORE, choiceOf({ tls: { mode: 'controller' } }));
+    expect(ing.metadata.annotations).toBeUndefined();
+    expect(ing.spec.tls).toBeUndefined();
+  });
+
+  it("lets the user's annotation win over Cairn's on the same key, and says so", () => {
+    const annotations = [{ key: 'cert-manager.io/cluster-issuer', value: 'letsencrypt-http' }];
+    const v = exposureView({ ...NEW_EXPOSURE, tls: lca, annotations }, withCertManager());
+    expect(exposureIngress(STORE, v.choice).metadata.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'letsencrypt-http' });
+    expect(v.warnings).toEqual([expect.stringMatching(/cert-manager\.io\/cluster-issuer.*letsencrypt-http.*wins/)]);
+    expect(exposureView({ ...NEW_EXPOSURE, tls: lca }, withCertManager()).warnings).toEqual([]);
+  });
+
+  it('warns that an Ingress naming two issuers gets no certificate at all', () => {
+    const annotations = [{ key: 'cert-manager.io/issuer', value: 'storage-selfsigned' }];
+    const v = exposureView({ ...NEW_EXPOSURE, tls: lca, annotations }, withCertManager());
+    expect(exposureIngress(STORE, v.choice).metadata.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'lab-ca', 'cert-manager.io/issuer': 'storage-selfsigned' });
+    expect(v.warnings).toEqual([expect.stringMatching(/two issuers.*cert-manager issues nothing/)]);
   });
 });
 
@@ -260,6 +404,7 @@ describe('the Exposures of a store', () => {
         host: 's3-test-store.192.0.2.10.nip.io',
         className: 'traefik',
         endpoints: ['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io'],
+        tls: { mode: 'controller' },
       },
     ]);
   });
@@ -301,6 +446,18 @@ describe('the Exposures of a store', () => {
     expect(storeExposures(STORE, [edited]).map(x => x.kind)).toEqual(['shared']);
   });
 
+  it("reads the TLS back: the issuer of cert-manager's annotation, a Secret made elsewhere, or the controller's certificate", () => {
+    const tlsOf = (ing: Obj) => storeExposures(STORE, [ing])[0].tls;
+    expect(tlsOf(HAND_MADE_INGRESS)).toEqual({ mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } });
+    const withIssuer = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { 'cert-manager.io/issuer': 'storage-selfsigned' } } };
+    expect(tlsOf(withIssuer)).toEqual({ mode: 'issuer', issuer: { kind: 'Issuer', name: 'storage-selfsigned' } });
+    const ownSecret = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { 'team.example.org/owner': 'storage' } } };
+    expect(tlsOf(ownSecret)).toEqual({ mode: 'secret', secretName: 's3-public-tls' });
+    const otherHost = { ...ownSecret, spec: { ...ownSecret.spec, tls: [{ hosts: ['tools.example.org'], secretName: 'tools-tls' }] } };
+    expect(tlsOf(otherHost)).toEqual({ mode: 'controller' });
+    expect(tlsOf(CAIRN_INGRESS)).toEqual({ mode: 'controller' });
+  });
+
   it('ignores an Ingress in another namespace', () => {
     expect(storeExposures(STORE, [{ ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, namespace: 'apps' } }])).toEqual([]);
   });
@@ -313,20 +470,22 @@ describe('changing an Exposure', () => {
   const annotated: Obj = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, annotations: { [MIDDLEWARE]: 'rook-ceph-limits@kubernetescrd' } } };
   /* The patch Change sends: what applyChange computes from the Ingress before and after (the dialog passes the Ingress as `changing`). */
   const patchOf = (x: Exposure, f: ExposureForm, ctx = onK4all()) =>
-    jsonPatch(cleanForDiff(x.ingress), cleanForDiff(exposureUpdate(x, exposureView(f, { ...ctx, changing: x.ingress }).choice)));
+    updatePatch(x.ingress, exposureUpdate(x, exposureView(f, { ...ctx, changing: x.ingress }).choice));
   const ruleTo = (host: string, port: Record<string, unknown>) => ({
     host,
     http: { paths: [{ backend: { service: { name: 'rook-ceph-rgw-test-store', port } }, path: '/', pathType: 'Prefix' }] },
   });
 
-  it('starts from the Exposure: its class, its host and its annotations', () => {
-    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: null, host: 's3-test-store.192.0.2.10.nip.io', annotations: [] });
+  it('starts from the Exposure: its class, its host, its TLS and its annotations', () => {
+    expect(changeForm(exposureOf(CAIRN_INGRESS))).toEqual({ className: null, host: 's3-test-store.192.0.2.10.nip.io', annotations: [], tls: { mode: 'controller' } });
     expect(exposureView(changeForm(exposureOf(CAIRN_INGRESS)), offK4all({ changing: CAIRN_INGRESS })).choice.className).toBe('traefik');
-    expect(changeForm(exposureOf(HAND_MADE_INGRESS)).annotations).toEqual([
-      { key: 'cert-manager.io/cluster-issuer', value: 'lab-ca' },
-      { key: 'team.example.org/owner', value: 'storage' },
-    ]);
     expect(changeForm(exposureOf(CAIRN_INGRESS), 's3-test-store.192.0.2.20.nip.io').host).toBe('s3-test-store.192.0.2.20.nip.io');
+  });
+
+  it("shows the issuer annotation as the TLS choice, not among the annotations: it is Cairn's", () => {
+    const f = changeForm(exposureOf(HAND_MADE_INGRESS));
+    expect(f.tls).toEqual({ mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } });
+    expect(f.annotations).toEqual([{ key: 'team.example.org/owner', value: 'storage' }]);
   });
 
   it('does not warn that the Exposure being changed uses its own host', () => {
@@ -390,8 +549,8 @@ describe('changing an Exposure', () => {
     expect(after.metadata.annotations).toEqual(HAND_MADE_INGRESS.metadata.annotations);
   });
 
-  it("patches only the annotations the user edited: the user's value wins, a removed row is removed", () => {
-    const x = exposureOf(HAND_MADE_INGRESS);
+  it("patches only the annotations the user edited: the user's value wins, a removed row is removed, the issuer stays", () => {
+    const x = exposureOf({ ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { ...HAND_MADE_INGRESS.metadata.annotations, 'team.example.org/cost': 'a' } } });
     const f = {
       ...changeForm(x),
       annotations: [
@@ -400,10 +559,10 @@ describe('changing an Exposure', () => {
       ],
     };
     expect(patchOf(x, f, offK4all())).toEqual([
-      { op: 'test', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' },
-      { op: 'remove', path: '/metadata/annotations/cert-manager.io~1cluster-issuer' },
       { op: 'test', path: '/metadata/annotations/team.example.org~1owner', value: 'storage' },
       { op: 'replace', path: '/metadata/annotations/team.example.org~1owner', value: 'platform' },
+      { op: 'test', path: '/metadata/annotations/team.example.org~1cost', value: 'a' },
+      { op: 'remove', path: '/metadata/annotations/team.example.org~1cost' },
       { op: 'add', path: '/metadata/annotations/traefik.ingress.kubernetes.io~1router.middlewares', value: 'rook-ceph-limits@kubernetescrd' },
     ]);
   });
@@ -413,6 +572,150 @@ describe('changing an Exposure', () => {
     expect(patchOf(x, { ...changeForm(x), annotations: [{ key: 'team.example.org/owner', value: 'storage' }] })).toEqual([
       { op: 'add', path: '/metadata/annotations', value: { 'team.example.org/owner': 'storage' } },
     ]);
+  });
+});
+
+describe('changing the TLS of an Exposure', () => {
+  const exposureOf = (ing: Obj): Exposure => storeExposures(STORE, [ing])[0];
+  const patchOf = (x: Exposure, f: ExposureForm, ctx = withCertManager()) =>
+    updatePatch(x.ingress, exposureUpdate(x, exposureView(f, { ...ctx, changing: x.ingress }).choice));
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  /* An Ingress made by hand whose certificate comes from a Secret made elsewhere: no issuer annotation. */
+  const OWN_SECRET = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { 'team.example.org/owner': 'storage' } } };
+
+  it("gives Cairn's Exposure an issuer: the annotation and a TLS section with the Secret s3-<store>-tls", () => {
+    const x = exposureOf(CAIRN_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), tls: lca })).toEqual([
+      { op: 'add', path: '/metadata/annotations', value: { 'cert-manager.io/cluster-issuer': 'lab-ca' } },
+      { op: 'add', path: '/spec/tls', value: [{ hosts: ['s3-test-store.192.0.2.10.nip.io'], secretName: 's3-test-store-tls' }] },
+    ]);
+  });
+
+  it("goes back to the controller's certificate: the issuer annotation and the TLS section go, the other annotations stay", () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), tls: { mode: 'controller' } })).toEqual([
+      { op: 'test', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' },
+      { op: 'remove', path: '/metadata/annotations/cert-manager.io~1cluster-issuer' },
+      { op: 'test', path: '/spec/tls', value: [{ hosts: ['s3.example.org'], secretName: 's3-public-tls' }] },
+      { op: 'remove', path: '/spec/tls' },
+    ]);
+  });
+
+  it("takes the issuer off an Ingress applied with kubectl key by key, leaving kubectl's copy alone", () => {
+    const LAST_APPLIED = 'kubectl.kubernetes.io/last-applied-configuration';
+    const applied = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { [LAST_APPLIED]: '{}', 'cert-manager.io/cluster-issuer': 'lab-ca' } } };
+    const x = exposureOf(applied);
+    expect(changeForm(x).annotations).toEqual([]);
+    expect(patchOf(x, { ...changeForm(x), tls: { mode: 'controller' } }).map(o => [o.op, o.path])).toEqual([
+      ['test', '/metadata/annotations/cert-manager.io~1cluster-issuer'],
+      ['remove', '/metadata/annotations/cert-manager.io~1cluster-issuer'],
+      ['test', '/spec/tls'],
+      ['remove', '/spec/tls'],
+    ]);
+  });
+
+  it('keeps the TLS entries of other hosts when it takes the Exposure off TLS', () => {
+    const both = { ...HAND_MADE_INGRESS, spec: { ...HAND_MADE_INGRESS.spec, tls: [{ hosts: ['s3.example.org', 'tools.example.org'], secretName: 's3-public-tls' }] } };
+    const x = exposureOf(both);
+    const after = exposureUpdate(x, exposureView({ ...changeForm(x), tls: { mode: 'controller' } }, withCertManager({ changing: both })).choice);
+    expect(after.spec.tls).toEqual([{ hosts: ['tools.example.org'], secretName: 's3-public-tls' }]);
+  });
+
+  it('moves from a ClusterIssuer to an Issuer by swapping the annotation, keeping the TLS section', () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), tls: { mode: 'issuer', issuer: { kind: 'Issuer', name: 'storage-selfsigned' } } })).toEqual([
+      { op: 'test', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' },
+      { op: 'remove', path: '/metadata/annotations/cert-manager.io~1cluster-issuer' },
+      { op: 'add', path: '/metadata/annotations/cert-manager.io~1issuer', value: 'storage-selfsigned' },
+    ]);
+  });
+
+  it("hands a Secret made elsewhere to an issuer: the annotation only, the TLS section keeps its Secret", () => {
+    const x = exposureOf(OWN_SECRET);
+    expect(patchOf(x, { ...changeForm(x), tls: lca })).toEqual([{ op: 'add', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' }]);
+  });
+
+  it('changes nothing when the TLS was not edited, whatever it is and whatever the cluster offers', () => {
+    for (const ing of [HAND_MADE_INGRESS, OWN_SECRET, CAIRN_INGRESS]) {
+      const x = exposureOf(ing);
+      for (const ctx of [withCertManager(), withCertManager({ clusterIssuers: 'denied', issuers: 'denied' }), onK4all({ clusterIssuers: 'missing', issuers: 'missing' }), onK4all()])
+        expect(patchOf(x, changeForm(x), ctx)).toEqual([]);
+    }
+  });
+
+  it('moves only the hosts of the rules and of the TLS section on a host change: the Secret keeps its name', () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    expect(patchOf(x, { ...changeForm(x), host: 's3.example.net' }).map(o => [o.op, o.path])).toEqual([
+      ['test', '/spec/tls'],
+      ['replace', '/spec/tls'],
+      ['test', '/spec/rules'],
+      ['replace', '/spec/rules'],
+    ]);
+  });
+
+  it("keeps the Exposure's own TLS among the choices when the cluster does not offer it", () => {
+    const tlsKeys = (ing: Obj, ctx: ExposureContext) => exposureView(changeForm(exposureOf(ing)), { ...ctx, changing: ing }).tls.map(o => [o.label, o.detail]);
+    expect(tlsKeys(HAND_MADE_INGRESS, onK4all({ clusterIssuers: 'missing', issuers: 'missing' }))).toEqual([
+      ["Controller's certificate", null],
+      ['ClusterIssuer lab-ca', null],
+    ]);
+    const broken = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { 'cert-manager.io/cluster-issuer': 'broken-ca' } } };
+    expect(tlsKeys(broken, withCertManager()).pop()).toEqual(['ClusterIssuer broken-ca', 'not Ready']);
+    const gone = { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: { 'cert-manager.io/cluster-issuer': 'gone-ca' } } };
+    expect(tlsKeys(gone, withCertManager()).pop()).toEqual(['ClusterIssuer gone-ca', 'not found']);
+    expect(tlsKeys(OWN_SECRET, withCertManager()).pop()).toEqual(['The Secret s3-public-tls', 'not from cert-manager']);
+  });
+
+  it("lets a listed issuer annotation win over the Exposure's TLS choice", () => {
+    const x = exposureOf(HAND_MADE_INGRESS);
+    const f = { ...changeForm(x), annotations: [...(changeForm(x).annotations ?? []), { key: 'cert-manager.io/cluster-issuer', value: 'letsencrypt-http' }] };
+    expect(patchOf(x, f)).toEqual([
+      { op: 'test', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'lab-ca' },
+      { op: 'replace', path: '/metadata/annotations/cert-manager.io~1cluster-issuer', value: 'letsencrypt-http' },
+    ]);
+  });
+});
+
+describe("the state of an Exposure's certificate", () => {
+  /* Cairn's Exposure with the ClusterIssuer lab-ca, as Expose creates it. */
+  const withIssuer = storeExposures(STORE, [
+    exposureIngress(STORE, exposureView({ ...NEW_EXPOSURE, tls: { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } }, withCertManager()).choice),
+  ])[0];
+
+  it("is ready, with its end of validity, once cert-manager's Certificate named after the TLS Secret is Ready", () => {
+    expect(certificateState(withIssuer, [CERT_READY])).toEqual({ state: 'ready', certificate: 's3-test-store-tls', notAfter: '2027-02-18T00:49:21Z' });
+  });
+
+  it("is waiting, with cert-manager's reason, while it issues", () => {
+    expect(certificateState(withIssuer, [CERT_WAITING])).toEqual({
+      state: 'waiting',
+      certificate: 's3-test-store-tls',
+      reason: 'Issuing certificate as Secret does not exist',
+      failed: false,
+    });
+  });
+
+  it("is waiting, with the failure, after an issuance failed (cert-manager retries)", () => {
+    expect(certificateState(withIssuer, [CERT_FAILED])).toMatchObject({ state: 'waiting', failed: true, reason: expect.stringMatching(/order is in "invalid" state/) });
+  });
+
+  it('is waiting while cert-manager has not made the Certificate, and counts only the Exposure namespace', () => {
+    const elsewhere = { ...CERT_READY, metadata: { ...CERT_READY.metadata, namespace: 'apps' } };
+    expect(certificateState(withIssuer, [elsewhere])).toMatchObject({ state: 'waiting', reason: expect.stringMatching(/has not made the Certificate s3-test-store-tls yet/) });
+  });
+
+  it('says why it is unknown, or why nothing issues it', () => {
+    expect(certificateState(withIssuer, 'denied')).toEqual({ state: 'unknown', reason: expect.stringMatching(/role does not allow/) });
+    expect(certificateState(withIssuer, null)).toEqual({ state: 'unknown', reason: expect.stringMatching(/reading/i) });
+    expect(certificateState(withIssuer, 'missing')).toMatchObject({ state: 'waiting', failed: true, reason: expect.stringMatching(/cert-manager is not installed/) });
+    const noSection = storeExposures(STORE, [{ ...withIssuer.ingress, spec: { ...withIssuer.ingress.spec, tls: undefined } }])[0];
+    expect(certificateState(noSection, [CERT_READY])).toMatchObject({ state: 'waiting', failed: true, reason: expect.stringMatching(/No TLS section names/) });
+  });
+
+  it("is none with the controller's certificate or a Secret made elsewhere", () => {
+    const [cairn, handMade] = storeExposures(STORE, [CAIRN_INGRESS, { ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: {} } }]);
+    expect(certificateState(cairn, [CERT_READY])).toBeNull();
+    expect(certificateState(handMade, [CERT_READY])).toBeNull();
   });
 });
 
@@ -447,7 +750,7 @@ describe('a nip.io host with an old address', () => {
     const x = hosted('s3-test-store.192.0.2.9.nip.io');
     const f = changeForm(x, staleHost(x, 'test-store', k4all)?.host);
     const after = exposureUpdate(x, exposureView(f, onK4all({ changing: x.ingress })).choice);
-    expect(jsonPatch(cleanForDiff(x.ingress), cleanForDiff(after)).map(o => [o.op, o.path])).toEqual([
+    expect(updatePatch(x.ingress, after).map(o => [o.op, o.path])).toEqual([
       ['test', '/spec/rules'],
       ['replace', '/spec/rules'],
     ]);
@@ -519,12 +822,29 @@ describe('what Change and Remove mean, for the change preview', () => {
     expect(changed(cairn, { className: 'nginx' })).not.toMatch(/instead of http/);
   });
 
-  it('says that the TLS section follows the host, and that an Ingress made by hand keeps everything else', () => {
+  it('says that the TLS section follows the host, that cert-manager issues a new certificate, and that an Ingress made by hand keeps everything else', () => {
     const lines = changed(handMade, { host: 's3.example.net' });
     expect(lines).toMatch(/TLS section .*s3\.example\.net/);
-    expect(lines).toContain('s3-public-tls');
+    expect(lines).toMatch(/cert-manager issues a new certificate for s3\.example\.net from the ClusterIssuer lab-ca into the Secret s3-public-tls/);
+    expect(lines).toMatch(/until it is ready, https:\/\/s3\.example\.net has no valid certificate/i);
     expect(lines).toMatch(/made by hand/i);
-    expect(changed(cairn, { host: 's3.example.net' })).not.toMatch(/TLS section/);
+    expect(changed(cairn, { host: 's3.example.net' })).not.toMatch(/TLS section|cert-manager/);
+    const ownSecret = storeExposures(STORE, [{ ...HAND_MADE_INGRESS, metadata: { ...HAND_MADE_INGRESS.metadata, annotations: {} } }])[0];
+    expect(changed(ownSecret, { host: 's3.example.net' })).toMatch(/certificate in the Secret s3-public-tls must cover it/);
+    expect(changed(ownSecret, { host: 's3.example.net' })).not.toMatch(/cert-manager issues/);
+  });
+
+  it('says what a TLS change does: cert-manager issues a certificate, or https:// goes back to the controller and the Secret stays', () => {
+    const on = changed(cairn, { tls: { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } });
+    expect(on).toMatch(/cert-manager issues a certificate for s3-test-store\.192\.0\.2\.10\.nip\.io from the ClusterIssuer lab-ca into the Secret s3-test-store-tls/);
+    expect(on).toMatch(/Cairn adds no redirect/);
+    const swap = changed(handMade, { tls: { mode: 'issuer', issuer: { kind: 'Issuer', name: 'storage-selfsigned' } } });
+    expect(swap).toMatch(/new certificate .*from the Issuer storage-selfsigned .*instead of the ClusterIssuer lab-ca/);
+    const off = changed(handMade, { tls: { mode: 'controller' } });
+    expect(off).toMatch(/controller's own certificate/);
+    expect(off).toMatch(/Secret s3-public-tls stays/);
+    expect(off).toMatch(/cert-manager deletes the Certificate it made/);
+    expect(changed(handMade, {})).not.toMatch(/cert-manager|https:\/\//);
   });
 
   it('says Remove takes the Exposed endpoints away, keeps the store and its Cluster endpoint, and leaves the TLS Secret', () => {
@@ -534,6 +854,35 @@ describe('what Change and Remove mean, for the change preview', () => {
     expect(cairnLines).toMatch(/Expose .* again/);
     expect(cairnLines).not.toMatch(/Secret/);
     expect(removeConsequences(STORE, handMade).join('\n')).toMatch(/Secret s3-public-tls stays/);
+  });
+
+  it("says Remove of an Exposure with an issuer takes cert-manager's Certificate with it, and the Secret stays", () => {
+    const lines = removeConsequences(STORE, handMade).join('\n');
+    expect(lines).toMatch(/Certificate s3-public-tls goes with the Ingress/);
+    expect(lines).toMatch(/TLS Secret s3-public-tls stays/);
+  });
+});
+
+describe('what Expose with an issuer means, for the change preview', () => {
+  const lca = { mode: 'issuer', issuer: { kind: 'ClusterIssuer', name: 'lab-ca' } } as const;
+  const lines = (f: Partial<ExposureForm>) => exposeConsequences(STORE, exposureView({ ...NEW_EXPOSURE, ...f }, withCertManager()).choice).join('\n');
+
+  it('says cert-manager issues a certificate into s3-<store>-tls, https:// waits on the controller meanwhile, and http:// keeps answering', () => {
+    const l = lines({ tls: lca });
+    expect(l).toMatch(/cert-manager issues a certificate for s3-test-store\.192\.0\.2\.10\.nip\.io from the ClusterIssuer lab-ca into the Secret s3-test-store-tls/);
+    expect(l).toMatch(/until it is ready, https:\/\/ answers with the ingress controller's own certificate/i);
+    expect(l).toMatch(/Cairn adds no redirect/);
+    expect(l).not.toMatch(/No TLS section/);
+  });
+
+  it('says there is no TLS section when only a listed annotation names an issuer', () => {
+    const l = lines({ tls: { mode: 'controller' }, annotations: [{ key: 'cert-manager.io/cluster-issuer', value: 'lab-ca' }] });
+    expect(l).toMatch(/No TLS section/);
+    expect(l).not.toMatch(/cert-manager issues/);
+  });
+
+  it('names the issuer the final Ingress has, the one the user listed', () => {
+    expect(lines({ tls: lca, annotations: [{ key: 'cert-manager.io/cluster-issuer', value: 'letsencrypt-http' }] })).toMatch(/from the ClusterIssuer letsencrypt-http/);
   });
 });
 

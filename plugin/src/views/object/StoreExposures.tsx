@@ -1,6 +1,7 @@
 /*
  * The Exposed endpoint on the store band: every Exposure of the store
- * (Cairn's, made by hand, shared) with its kind and Exposed endpoints,
+ * (Cairn's, made by hand, shared) with its kind, Exposed endpoints and
+ * certificate (the state of cert-manager's Certificate for an issuer),
  * Change and Remove on those Cairn may edit, the stale nip.io host warning
  * with "Update host", and Expose while Cairn has not exposed the store.
  * The decisions are in src/model/exposure.ts.
@@ -9,12 +10,13 @@
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
-import { ingressAttrs, removeExposure, useK4allIngress } from '../../api/exposureOps';
+import { ingressAttrs, removeExposure, useCertificates, useK4allIngress } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { useCan } from '../../api/permissions';
-import { exposeBlocker, Exposure, ExposureKind, K4allIngress, staleHost, storeExposures } from '../../model/exposure';
+import { certificateState, CertList, exposeBlocker, Exposure, ExposureKind, K4allIngress, staleHost, storeExposures } from '../../model/exposure';
 import { Obj } from '../../model/types';
 import { Action } from '../../ui/kit';
+import { Mark } from '../../ui/Mark';
 import { STATE } from '../../ui/tokens';
 import { useTokens } from '../../ui/useTokens';
 import { openChangeExposure, openExpose } from './objDialogs';
@@ -43,15 +45,25 @@ export function StoreExposures({ store, deleting }: { store: Obj; deleting: bool
   const canPatch = useCan(ingressAttrs('patch', ns));
   const canDelete = useCan(ingressAttrs('delete', ns));
   const list = kube.ingresses;
+  const exposures = list.loaded && !list.forbidden ? storeExposures(store, list.items) : [];
+  // cert-manager's Certificates, read only while an Exposure has an issuer.
+  const certificates = useCertificates(ns, exposures.some(x => x.tls.mode === 'issuer'));
   if (list.forbidden) return <Box sx={{ color: t.basaltMuted }}>Unknown: your role does not allow listing Ingresses in {ns}</Box>;
   if (!list.loaded) return <Box sx={{ color: t.basaltMuted }}>Reading Ingresses…</Box>;
-  const exposures = storeExposures(store, list.items);
   const why = (ok: boolean, verb: string) =>
     deleting ? 'Rook is deleting it' : ok ? null : `Your role does not allow ${verb} Ingresses in ${ns}: it takes cairn-admin there`;
   return (
     <Box sx={{ display: 'grid', gap: 1.5 }}>
       {exposures.map(x => (
-        <ExposureRow key={x.ingress.metadata.name} store={store} x={x} k4all={k4all} changeReason={why(canPatch, 'changing')} removeReason={why(canDelete, 'deleting')} />
+        <ExposureRow
+          key={x.ingress.metadata.name}
+          store={store}
+          x={x}
+          k4all={k4all}
+          certificates={certificates}
+          changeReason={why(canPatch, 'changing')}
+          removeReason={why(canDelete, 'deleting')}
+        />
       ))}
       {!exposures.some(x => x.kind === 'cairn') && (
         <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -71,12 +83,14 @@ function ExposureRow({
   store,
   x,
   k4all,
+  certificates,
   changeReason,
   removeReason,
 }: {
   store: Obj;
   x: Exposure;
   k4all: K4allIngress;
+  certificates: CertList;
   changeReason: string | null;
   removeReason: string | null;
 }) {
@@ -104,6 +118,7 @@ function ExposureRow({
           </>
         )}
       </Box>
+      <CertificateLine x={x} certificates={certificates} />
       {stale && (
         <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap', fontSize: 12.5, color: STATE.warn }}>
           <Icon icon="mdi:alert-outline" width={16} style={{ flex: 'none' }} />
@@ -117,6 +132,32 @@ function ExposureRow({
           )}
         </Box>
       )}
+    </Box>
+  );
+}
+
+/** Where https:// gets its certificate; with an issuer, the state of cert-manager's Certificate. Nothing for the controller's own. */
+function CertificateLine({ x, certificates }: { x: Exposure; certificates: CertList }) {
+  const t = useTokens();
+  const c = certificateState(x, certificates);
+  if (x.tls.mode === 'controller') return null;
+  const from = x.tls.mode === 'issuer' ? `Certificate from the ${x.tls.issuer.kind} ${x.tls.issuer.name}` : `Certificate in the Secret ${x.tls.secretName}, not from cert-manager`;
+  return (
+    <Box sx={{ display: 'flex', gap: 0.75, alignItems: 'baseline', flexWrap: 'wrap', fontSize: 12.5, color: t.basaltMuted }}>
+      <span>{from}</span>
+      {c?.state === 'ready' && (
+        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75, color: '#E8EEF1' }}>
+          <Mark tone="ok" size={8} />
+          ready{c.notAfter ? `, valid until ${c.notAfter.slice(0, 10)}` : ''}
+        </Box>
+      )}
+      {c?.state === 'waiting' && (
+        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'baseline', gap: 0.75, color: c.failed ? STATE.warn : '#E8EEF1', minWidth: 0 }}>
+          <Mark tone={c.failed ? 'warn' : 'move'} size={8} />
+          <span>waiting: {c.reason}</span>
+        </Box>
+      )}
+      {c?.state === 'unknown' && <span>{c.reason}</span>}
     </Box>
   );
 }

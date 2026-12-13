@@ -5,14 +5,17 @@
  * owns. Pure: plain objects in, plain objects out, no API calls.
  *
  * It answers which address and class are k4all's, the Exposures of a
- * store (Cairn's, made by hand, shared), the default host, the Expose and
- * Change form's state (prefill, problems, warnings, extra annotations), the
- * Ingress to create, the Ingress after a change (patched field by field),
- * a stale nip.io host, and what creating, changing, removing an Exposure
- * or deleting the store means. The store's advertised endpoint is never
- * touched (ADR-0001).
+ * store (Cairn's, made by hand, shared) with their TLS read back, the
+ * default host, the Expose and Change form's state (prefill, problems,
+ * warnings, TLS choices from cert-manager's issuers, extra annotations),
+ * the Ingress to create, the Ingress after a change (patched field by
+ * field), a stale nip.io host, the state of an issuer's certificate, and
+ * what creating, changing, removing an Exposure or deleting the store
+ * means. Cairn never adds a redirect, nor anything that makes the router
+ * TLS-only. The store's advertised endpoint is never touched (ADR-0001).
  */
 
+import { HIDDEN_ANNOTATIONS } from './diff';
 import { rgwServiceName, storeInfo } from './object';
 import { Obj } from './types';
 
@@ -35,6 +38,23 @@ function ipv4(s: string): string | null {
   const parts = s.split('.');
   if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return null;
   return parts.map(Number).join('.');
+}
+
+/** Ranges no public server reaches: RFC 1918, shared address space (RFC 6598), loopback, link-local. */
+const PRIVATE_RANGES: [string, number][] = [
+  ['10.0.0.0', 8],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+];
+
+const ipNumber = (ip: string): number => ip.split('.').reduce((n, p) => n * 256 + Number(p), 0);
+
+function isPrivateIpv4(ip: string): boolean {
+  const n = ipNumber(ip);
+  return PRIVATE_RANGES.some(([base, bits]) => Math.floor(n / 2 ** (32 - bits)) === Math.floor(ipNumber(base) / 2 ** (32 - bits)));
 }
 
 /**
@@ -76,6 +96,73 @@ export interface Exposure {
   className: string;
   /** The Exposed endpoints: http:// and https:// on each host, with the path when it is not `/`. */
   endpoints: string[];
+  /** Where https:// gets its certificate, read back from the Ingress. */
+  tls: Tls;
+}
+
+/* ------------------------------------------------------------ TLS */
+
+/** cert-manager's annotations that name the issuer of an Ingress's certificates (ingress-shim). */
+const A_CLUSTER_ISSUER = 'cert-manager.io/cluster-issuer';
+const A_ISSUER = 'cert-manager.io/issuer';
+
+/** A cert-manager issuer: cluster-wide, or in the store's namespace. */
+export interface IssuerRef {
+  kind: 'ClusterIssuer' | 'Issuer';
+  name: string;
+}
+
+/**
+ * Where https:// gets its certificate. `controller`: no TLS section, the
+ * ingress controller's own certificate. `issuer`: cert-manager's annotation
+ * and a TLS section, so cert-manager issues it into the section's Secret.
+ * `secret`: a TLS section whose Secret comes from elsewhere (only read back
+ * from an Ingress made by hand; Cairn never offers it).
+ */
+export type Tls = { mode: 'controller' } | { mode: 'issuer'; issuer: IssuerRef } | { mode: 'secret'; secretName: string };
+
+const CONTROLLER_TLS: Tls = { mode: 'controller' };
+
+/** The annotations Cairn manages on its Exposure: the issuer of the TLS choice. */
+const TLS_ANNOTATIONS = [A_CLUSTER_ISSUER, A_ISSUER];
+
+/** The annotation that hands the TLS section to cert-manager's issuer; none for the controller's certificate or a Secret. */
+const issuerAnnotations = (tls: Tls | undefined): Record<string, string> =>
+  tls?.mode === 'issuer' ? { [tls.issuer.kind === 'ClusterIssuer' ? A_CLUSTER_ISSUER : A_ISSUER]: tls.issuer.name } : {};
+
+/** The Secret cert-manager issues an Exposure's certificate into: `s3-<store>-tls` for Cairn's. */
+const tlsSecretName = (ingressName: string) => `${ingressName}-tls`;
+
+/** The hosts the TLS section names for the choice: the one place that says which. */
+const tlsHosts = (choice: ExposureChoice): string[] => [choice.host];
+
+/** The issuer cert-manager's annotation names on the Ingress, or null. */
+function issuerOf(ing: Obj): IssuerRef | null {
+  const a = ing.metadata.annotations ?? {};
+  if (a[A_CLUSTER_ISSUER]) return { kind: 'ClusterIssuer', name: a[A_CLUSTER_ISSUER] };
+  if (a[A_ISSUER]) return { kind: 'Issuer', name: a[A_ISSUER] };
+  return null;
+}
+
+/** The TLS entry with a Secret that names the host; with no host, the first with a Secret. */
+const tlsEntry = (ing: Obj, host?: string): { hosts?: string[]; secretName: string } | undefined =>
+  ((ing.spec?.tls ?? []) as any[]).find(t => t?.secretName && (!host || (t.hosts ?? []).includes(host)));
+
+/**
+ * The certificate https:// gets on the host, as the controller and
+ * cert-manager act on the Ingress: an issuer only with a TLS entry naming
+ * the host (an issuer annotation alone issues nothing), for the previews.
+ */
+function servedTls(ing: Obj, host: string): Tls {
+  return tlsEntry(ing, host) ? readTls(ing, host) : CONTROLLER_TLS;
+}
+
+/** The TLS of an Ingress for its host: the issuer annotation first, then a TLS entry with a Secret, else the controller's. */
+function readTls(ing: Obj, host?: string): Tls {
+  const issuer = issuerOf(ing);
+  if (issuer) return { mode: 'issuer', issuer };
+  const entry = tlsEntry(ing, host);
+  return entry ? { mode: 'secret', secretName: String(entry.secretName) } : CONTROLLER_TLS;
 }
 
 const KIND_ORDER: ExposureKind[] = ['cairn', 'handMade', 'shared'];
@@ -125,12 +212,14 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
       const path = r.path.replace(/\/+$/, '');
       if (h) for (const scheme of ['http', 'https']) endpoints.add(`${scheme}://${h}${path}`);
     }
+    const host = hosts.find(r => r.host)?.host ?? '';
     out.push({
       ingress,
       kind,
-      host: hosts.find(r => r.host)?.host ?? '',
+      host,
       className: String(ingress.spec?.ingressClassName ?? ''),
       endpoints: [...endpoints],
+      tls: readTls(ingress, host),
     });
   }
   return out.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.ingress.metadata.name.localeCompare(b.ingress.metadata.name));
@@ -178,6 +267,39 @@ function nameHolder(store: Obj, ingresses: Obj[]): string | null {
   const ns = store.metadata.namespace;
   const name = exposureName(store.metadata.name);
   return ingresses.some(i => i.metadata.namespace === ns && i.metadata.name === name) ? `${ns}/${name}` : null;
+}
+
+/**
+ * The certificate of an Exposure with an issuer: cert-manager's ingress-shim
+ * makes a Certificate named after the TLS Secret, in the Ingress's
+ * namespace, and issues into the Secret. Ready, or waiting with
+ * cert-manager's reason (`failed` once an issuance failed: cert-manager
+ * retries with a back-off); unknown while the Certificates cannot be read.
+ */
+export type CertificateState =
+  | { state: 'ready'; certificate: string; notAfter: string | null }
+  | { state: 'waiting'; certificate: string; reason: string; failed: boolean }
+  | { state: 'unknown'; reason: string };
+
+/** The state of the Exposure's certificate; null when no issuer makes it (the controller's certificate, a Secret made elsewhere). */
+export function certificateState(x: Exposure, certificates: CertList): CertificateState | null {
+  if (x.tls.mode !== 'issuer') return null;
+  const entry = tlsEntry(x.ingress, x.host);
+  if (!entry) return { state: 'waiting', certificate: '', reason: `No TLS section names ${x.host || 'the host'}: cert-manager issues nothing for it.`, failed: true };
+  const certificate = String(entry.secretName);
+  if (certificates === 'missing') return { state: 'waiting', certificate, reason: 'cert-manager is not installed: nothing issues the certificate.', failed: true };
+  if (certificates === 'denied') return { state: 'unknown', reason: "Your role does not allow reading cert-manager's Certificates" };
+  if (certificates === null) return { state: 'unknown', reason: 'Reading the Certificate…' };
+  const here = certificates.filter(c => c.metadata.namespace === x.ingress.metadata.namespace);
+  const cert = here.find(c => c.metadata.name === certificate) ?? here.find(c => c.spec?.secretName === certificate);
+  if (!cert) return { state: 'waiting', certificate, reason: `cert-manager has not made the Certificate ${certificate} yet.`, failed: false };
+  const conds = (cert.status?.conditions ?? []) as any[];
+  const ready = conds.find(c => c?.type === 'Ready');
+  const issuing = conds.find(c => c?.type === 'Issuing');
+  if (ready?.status === 'True') return { state: 'ready', certificate, notAfter: cert.status?.notAfter ?? null };
+  const failed = (issuing?.status === 'False' && issuing?.reason === 'Failed') || !!cert.status?.lastFailureTime;
+  const reason = (failed && issuing?.message) || ready?.message || ready?.reason || issuing?.message || 'cert-manager is issuing it.';
+  return { state: 'waiting', certificate, reason: String(reason), failed };
 }
 
 /* ------------------------------------------------------- the host */
@@ -245,6 +367,8 @@ const K4ALL_CERT_NOTE =
 /* ------------------------------------------------------ the Expose form */
 
 const A_DEFAULT_CLASS = 'ingressclass.kubernetes.io/is-default-class';
+const NGINX_CONTROLLER = 'k8s.io/ingress-nginx';
+const A_NGINX_SSL_REDIRECT = 'nginx.ingress.kubernetes.io/ssl-redirect';
 
 /** One row of the extra annotations list, as typed. */
 export interface AnnotationRow {
@@ -258,9 +382,18 @@ export interface ExposureForm {
   host: string | null;
   /** Extra annotations, merged over Cairn's on the Ingress (the user's value wins). */
   annotations?: AnnotationRow[];
+  /** Where https:// gets its certificate; untouched: the controller's (Expose), the Exposure's own (Change). */
+  tls?: Tls | null;
 }
 
-export const NEW_EXPOSURE: ExposureForm = { className: null, host: null, annotations: [] };
+export const NEW_EXPOSURE: ExposureForm = { className: null, host: null, annotations: [], tls: null };
+
+/**
+ * A cert-manager list as Cairn read it: the items; 'missing' when the
+ * cert-manager.io API group is not served (cert-manager is not installed);
+ * 'denied' when the role may not list it; null while unknown.
+ */
+export type CertList = Obj[] | 'missing' | 'denied' | null;
 
 /** What the Expose fields know about the cluster. */
 export interface ExposureContext {
@@ -273,6 +406,10 @@ export interface ExposureContext {
   allIngresses: Obj[] | null;
   /** Change: the Ingress being changed, whose own hosts are no clash. */
   changing?: Obj | null;
+  /** cert-manager's ClusterIssuers; absent while unknown (only the controller's certificate is offered then). */
+  clusterIssuers?: CertList;
+  /** cert-manager's Issuers of the store's namespace; absent while unknown. */
+  issuers?: CertList;
 }
 
 /** The Exposure the form describes, with defaults filled in. */
@@ -281,6 +418,8 @@ export interface ExposureChoice {
   host: string;
   /** The extra annotations, by key (blank rows dropped). */
   annotations?: Record<string, string>;
+  /** Where https:// gets its certificate; absent: the controller's (create), unchanged (Change). */
+  tls?: Tls;
 }
 
 export interface ClassOption {
@@ -289,10 +428,27 @@ export interface ClassOption {
   isDefault: boolean;
 }
 
+/** One TLS choice of the form. */
+export interface TlsOption {
+  tls: Tls;
+  /** "Controller's certificate", "ClusterIssuer lab-ca". */
+  label: string;
+  /** What issues it: "CA", "self-signed", "ACME, HTTP-01"…; null when Cairn cannot tell. */
+  detail: string | null;
+  /** An ACME issuer (spec.acme): a public ACME server checks the name before it issues. */
+  acme: boolean;
+  /** An ACME issuer with a DNS-01 solver: the only kind that can issue a wildcard certificate. */
+  dns01: boolean;
+}
+
 export interface ExposureView {
-  choice: ExposureChoice;
+  choice: ExposureChoice & { tls: Tls };
   /** The classes to choose from, the default first. */
   classes: ClassOption[];
+  /** The TLS choices: the controller's certificate first, then the Ready issuers the store can use. */
+  tls: TlsOption[];
+  /** What the TLS choices depend on (cert-manager missing, the role, issuers not Ready). */
+  tlsHelp: string;
   /** An example for an empty host. */
   placeholder: string;
   /** What blocks the form, by field; annotations by row index. */
@@ -338,6 +494,89 @@ function annotationsOf(rows: AnnotationRow[]): { annotations: Record<string, str
   return { annotations, problems };
 }
 
+const sameTls = (a: Tls, b: Tls): boolean => tlsKey(a) === tlsKey(b);
+
+/** One string per TLS choice, for a select's value. */
+export const tlsKey = (t: Tls): string => (t.mode === 'issuer' ? `${t.issuer.kind}/${t.issuer.name}` : t.mode === 'secret' ? `secret/${t.secretName}` : 'controller');
+
+const isReady = (o: Obj): boolean => ((o.status?.conditions ?? []) as any[]).some(c => c?.type === 'Ready' && c?.status === 'True');
+
+/** What issues an issuer's certificates, in a few words. */
+function issuerDetail(o: Obj): string | null {
+  const spec = o.spec ?? {};
+  if (spec.acme) {
+    const solvers = ((spec.acme.solvers ?? []) as any[]).flatMap(x => [x?.http01 && 'HTTP-01', x?.dns01 && 'DNS-01']).filter(Boolean);
+    return ['ACME', ...new Set(solvers)].join(', ');
+  }
+  if (spec.ca) return 'CA';
+  if (spec.selfSigned) return 'self-signed';
+  if (spec.vault) return 'Vault';
+  if (spec.venafi) return 'Venafi';
+  return null;
+}
+
+function issuerOption(kind: IssuerRef['kind'], o: Obj): TlsOption {
+  const acme = o.spec?.acme;
+  return {
+    tls: { mode: 'issuer', issuer: { kind, name: o.metadata.name } },
+    label: `${kind} ${o.metadata.name}`,
+    detail: issuerDetail(o),
+    acme: !!acme,
+    dns01: !!acme && ((acme.solvers ?? []) as any[]).some(x => x?.dns01),
+  };
+}
+
+const CONTROLLER_OPTION: TlsOption = { tls: CONTROLLER_TLS, label: "Controller's certificate", detail: null, acme: false, dns01: false };
+
+/** The Exposure's own TLS in Change when it is not among the choices: an issuer not Ready or not found, or a Secret made elsewhere. */
+function keptOption(current: Tls, issuers: (readonly [IssuerRef['kind'], Obj])[], listed: boolean): TlsOption {
+  if (current.mode === 'secret') return { ...CONTROLLER_OPTION, tls: current, label: `The Secret ${current.secretName}`, detail: 'not from cert-manager' };
+  if (current.mode !== 'issuer') return CONTROLLER_OPTION;
+  const { kind, name } = current.issuer;
+  const found = issuers.find(([k, o]) => k === kind && o.metadata.name === name)?.[1];
+  if (found) return { ...issuerOption(kind, found), detail: 'not Ready' };
+  return { ...CONTROLLER_OPTION, tls: current, label: `${kind} ${name}`, detail: listed ? 'not found' : null };
+}
+
+const byName = (a: Obj, b: Obj) => a.metadata.name.localeCompare(b.metadata.name);
+
+/**
+ * The TLS choices: the controller's certificate, then the Ready
+ * ClusterIssuers and the Ready Issuers of the store's namespace; `current`
+ * stays a choice even when it is not among them (Change). With the help
+ * that says why an issuer is missing.
+ */
+function tlsOptions(ctx: ExposureContext, current: Tls): { options: TlsOption[]; help: string } {
+  const cis = ctx.clusterIssuers ?? null;
+  const nis = ctx.issuers ?? null;
+  const list = (l: CertList) => (Array.isArray(l) ? l : []);
+  const here = list(nis).filter(o => !o.metadata.namespace || o.metadata.namespace === ctx.store.namespace);
+  const all = [...list(cis).map(o => ['ClusterIssuer', o] as const), ...here.map(o => ['Issuer', o] as const)];
+  const ready = all.filter(([, o]) => isReady(o));
+  const options = [
+    CONTROLLER_OPTION,
+    ...ready.filter(([k]) => k === 'ClusterIssuer').map(([, o]) => o).sort(byName).map(o => issuerOption('ClusterIssuer', o)),
+    ...ready.filter(([k]) => k === 'Issuer').map(([, o]) => o).sort(byName).map(o => issuerOption('Issuer', o)),
+  ];
+  if (!options.some(o => sameTls(o.tls, current))) options.push(keptOption(current, all, Array.isArray(current.mode === 'issuer' && current.issuer.kind === 'Issuer' ? nis : cis)));
+  const notReady = all.filter(([, o]) => !isReady(o)).map(([, o]) => o.metadata.name);
+  const help: string[] = [];
+  if (cis === 'missing' || nis === 'missing') help.push("cert-manager is not installed: https:// answers with the ingress controller's certificate.");
+  else if (cis === null && nis === null) help.push("Reading cert-manager's issuers…");
+  else if (cis === 'denied' && nis === 'denied') help.push("Your role does not allow listing cert-manager's issuers: ask for cairn-viewer.");
+  else {
+    help.push(
+      ready.length
+        ? 'With an issuer, cert-manager issues a certificate for the host. Cairn adds no redirect either way.'
+        : `No Ready issuer for ${ctx.store.namespace}: https:// answers with the ingress controller's certificate.`
+    );
+    if (cis === 'denied') help.push('Your role does not allow listing ClusterIssuers.');
+    if (nis === 'denied') help.push(`Your role does not allow listing the Issuers of ${ctx.store.namespace}.`);
+    if (notReady.length) help.push(`Issuers that are not Ready are not offered: ${notReady.join(', ')}.`);
+  }
+  return { options, help: help.join(' ') };
+}
+
 /** The form's state: the choice with its defaults, and what is wrong with it. */
 export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureView {
   const classes = classOptions(ctx.classes ?? []);
@@ -365,8 +604,33 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
   const taken = host && ctx.allIngresses ? usedHosts(ctx.allIngresses, ctx.changing).get(host) : undefined;
   if (taken) warnings.push(`The Ingress ${taken} already uses ${host}: the ingress controller then picks which one answers.`);
   // An Ingress with a TLS section of its own (Change) does not serve the controller's certificate.
-  const notes = ctx.k4all.className && !ctx.changing?.spec?.tls?.length ? [K4ALL_CERT_NOTE] : [];
-  return { choice: { className, host, annotations: listed.annotations }, classes, placeholder, problems, warnings, notes };
+  const tls = f.tls ?? (ctx.changing ? readTls(ctx.changing) : CONTROLLER_TLS);
+  const { options, help: tlsHelp } = tlsOptions(ctx, tls);
+  const picked = options.find(o => sameTls(o.tls, tls));
+  const ip = host ? nipAddress(host) : null;
+  if (picked?.acme && tls.mode === 'issuer' && ip && isPrivateIpv4(ip))
+    warnings.push(
+      `${tls.issuer.name} is an ACME issuer: its ACME server must check that ${host} is yours, and it cannot. Over HTTP-01 it cannot reach ${ip}, a private address; over DNS-01 only nip.io writes records for nip.io names. The certificate will not be issued: choose another issuer, or a host in a DNS domain of your own.`
+    );
+  // ingress-nginx redirects http:// to https:// once an Ingress has a TLS section, which breaks a PUT on http://.
+  const nginx = classes.find(c => c.name === className)?.controller === NGINX_CONTROLLER;
+  if (nginx && tls.mode !== 'controller' && listed.annotations[A_NGINX_SSL_REDIRECT] !== 'false')
+    warnings.push(
+      `The class ${className} names the controller ${NGINX_CONTROLLER}: ingress-nginx redirects http:// to https:// by default once an Ingress has a TLS section, and a redirect breaks uploads from clients on http://. Add the annotation ${A_NGINX_SSL_REDIRECT} with the value "false" to keep http:// answering.`
+    );
+  const cairns = issuerAnnotations(tls);
+  for (const k of TLS_ANNOTATIONS) {
+    const v = listed.annotations[k];
+    if (v === undefined || v === cairns[k]) continue;
+    const other = TLS_ANNOTATIONS.find(o => o !== k && o in cairns);
+    warnings.push(
+      other
+        ? `You listed ${k}: ${v}, and the TLS choice sets ${other}: the Ingress then names two issuers, so cert-manager issues nothing. Remove the row, or choose that issuer under TLS.`
+        : `You listed ${k}: ${v}, which the TLS choice sets: your value wins on the Ingress. Choose the issuer under TLS instead, unless you mean it.`
+    );
+  }
+  const notes = ctx.k4all.className && tls.mode === 'controller' ? [K4ALL_CERT_NOTE] : [];
+  return { choice: { className, host, annotations: listed.annotations, tls }, classes, tls: options, tlsHelp, placeholder, problems, warnings, notes };
 }
 
 /* ------------------------------------------------------- the Ingress */
@@ -382,8 +646,8 @@ export function exposureView(f: ExposureForm, ctx: ExposureContext): ExposureVie
  */
 export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
   const name = store.metadata.name;
-  // Cairn sets no annotation of its own yet; the user's are merged over Cairn's, so theirs win on the same key.
-  const annotations: Record<string, string> = { ...(choice.annotations ?? {}) };
+  // The user's annotations are merged over Cairn's, so theirs win on the same key.
+  const annotations: Record<string, string> = { ...issuerAnnotations(choice.tls), ...(choice.annotations ?? {}) };
   return {
     apiVersion: 'networking.k8s.io/v1',
     kind: 'Ingress',
@@ -395,6 +659,7 @@ export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
     },
     spec: {
       ingressClassName: choice.className,
+      ...(choice.tls?.mode === 'issuer' ? { tls: [{ hosts: tlsHosts(choice), secretName: tlsSecretName(exposureName(name)) }] } : {}),
       rules: [
         {
           host: choice.host,
@@ -407,16 +672,19 @@ export function exposureIngress(store: Obj, choice: ExposureChoice): Obj {
 
 /* ---------------------------------------------------- changing it */
 
-/** Annotations the fields never show: kubectl's copy of the object. */
-const HIDDEN_ANNOTATIONS = new Set(['kubectl.kubernetes.io/last-applied-configuration']);
 
-/** The annotations the Change form lists: every one on the Ingress, so the user sees and edits them all. */
+/**
+ * The annotations the Change form lists: every one on the Ingress, so the
+ * user sees and edits them all, but kubectl's copy of the object and the
+ * issuer's: the TLS choice shows it (a row with its key still wins over
+ * the choice).
+ */
 function listedAnnotations(ing: Obj): Record<string, string> {
-  return Object.fromEntries(Object.entries(ing.metadata.annotations ?? {}).filter(([k]) => !HIDDEN_ANNOTATIONS.has(k)));
+  return Object.fromEntries(Object.entries(ing.metadata.annotations ?? {}).filter(([k]) => !HIDDEN_ANNOTATIONS.includes(k) && !TLS_ANNOTATIONS.includes(k)));
 }
 
 /**
- * The Change form of an Exposure: its host and annotations, the class
+ * The Change form of an Exposure: its host, TLS and annotations, the class
  * untouched (exposureView keeps the Ingress's own, with ExposureContext
  * .changing); `host` replaces the host ("Update host").
  */
@@ -425,16 +693,44 @@ export function changeForm(x: Exposure, host?: string): ExposureForm {
     className: null,
     host: host ?? x.host,
     annotations: Object.entries(listedAnnotations(x.ingress)).map(([key, value]) => ({ key, value })),
+    tls: x.tls,
   };
+}
+
+/**
+ * The Ingress `after` with the TLS choice for `host`: the issuer annotation
+ * swapped; for an issuer, a TLS section naming the host unless one does
+ * already (its Secret is kept); for the controller's certificate, the host
+ * taken out of the TLS section (entries of other hosts stay).
+ */
+function setTls(after: Obj, tls: Tls, host: string, choice: ExposureChoice): void {
+  const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
+  for (const k of TLS_ANNOTATIONS) delete annotations[k];
+  Object.assign(annotations, issuerAnnotations(tls));
+  if (Object.keys(annotations).length) after.metadata.annotations = annotations;
+  else delete after.metadata.annotations;
+  const spec = (after.spec ??= {});
+  if (tls.mode === 'issuer' && !tlsEntry(after, host)) spec.tls = [...(spec.tls ?? []), { hosts: tlsHosts(choice), secretName: tlsSecretName(after.metadata.name) }];
+  if (tls.mode === 'controller' && spec.tls) {
+    const drop = new Set([host, `*.${host}`]);
+    spec.tls = (spec.tls as any[]).flatMap(t => {
+      const hosts: string[] = t?.hosts ?? [];
+      if (!hosts.some(h => drop.has(h))) return [t];
+      const left = hosts.filter(h => !drop.has(h));
+      return left.length ? [{ ...t, hosts: left }] : [];
+    });
+    if (!spec.tls.length) delete spec.tls;
+  }
 }
 
 /**
  * The Ingress after Change: a copy of the live one with only what the user
  * edited changed. The class; the host, in each rule that serves it, in its
  * wildcard rule and in the TLS section, so paths, ports and certificates
- * follow; the annotations the form listed (a removed row is removed). Every
- * other field and annotation is left as it is, so the JSON Patch (with a
- * `test` for each edited field) touches nothing added by hand.
+ * follow; the TLS choice (the issuer annotation and the TLS section); the
+ * annotations the form listed (a removed row is removed), over Cairn's.
+ * Every other field and annotation is left as it is, so the JSON Patch
+ * (with a `test` for each edited field) touches nothing added by hand.
  */
 export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
   const after: Obj = JSON.parse(JSON.stringify(x.ingress));
@@ -452,6 +748,7 @@ export function exposureUpdate(x: Exposure, choice: ExposureChoice): Obj {
       for (const t of spec.tls ?? [])
         if (Array.isArray(t?.hosts)) t.hosts = t.hosts.map((h: string) => (h === from ? to : h === `*.${from}` ? `*.${to}` : h));
   }
+  if (choice.tls && !sameTls(choice.tls, x.tls)) setTls(after, choice.tls, to || from, choice);
   if (choice.annotations) {
     const annotations: Record<string, string> = { ...(after.metadata.annotations ?? {}) };
     for (const k of Object.keys(listedAnnotations(x.ingress))) if (!(k in choice.annotations)) delete annotations[k];
@@ -475,22 +772,50 @@ const words = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1
 const tlsSecrets = (ing: Obj, host: string): string[] =>
   ((ing.spec?.tls ?? []) as any[]).filter(t => host && (t?.hosts ?? []).includes(host) && t?.secretName).map(t => String(t.secretName));
 
-/** What Change means, one line each, for the change preview. */
+const issuerWords = (i: IssuerRef) => `the ${i.kind} ${i.name}`;
+
+/** What an issuer on a final Ingress does, for the previews of Expose and of a TLS change. */
+function issuedLine(ing: Obj, host: string, issuer: IssuerRef, before: Tls | null): string {
+  const secret = tlsEntry(ing, host)?.secretName ?? tlsSecretName(ing.metadata.name);
+  if (before?.mode === 'issuer')
+    return `cert-manager issues a new certificate for ${host} from ${issuerWords(issuer)} instead of ${issuerWords(before.issuer)}, into the Secret ${secret}.`;
+  return `cert-manager issues a certificate for ${host} from ${issuerWords(issuer)} into the Secret ${secret}${
+    before?.mode === 'secret' ? ', in place of the certificate it holds' : ''
+  }. Until it is ready, https:// answers with the ingress controller's own certificate. Cairn adds no redirect and nothing that makes the route TLS-only.`;
+}
+
+/** What Change means, one line each, for the change preview. Read from the Ingress Change produces, so a listed annotation that wins is told as it is. */
 export function changeConsequences(store: Obj, x: Exposure, choice: ExposureChoice): string[] {
   const from = x.host;
   const to = choice.host;
   const moved = !!to && to !== from;
+  const host = to || from;
   const ip = moved ? nipAddress(to) : null;
-  const secrets = moved ? tlsSecrets(x.ingress, from) : [];
+  const after = exposureUpdate(x, choice);
+  const was = servedTls(x.ingress, from);
+  const tls = servedTls(after, host);
+  const tlsChanged = !sameTls(tls, was);
+  const secrets = moved && !tlsChanged ? tlsSecrets(x.ingress, from) : [];
+  const left = tlsChanged && tls.mode === 'controller' ? tlsSecrets(x.ingress, from) : [];
   return [
     moved &&
       `The ingress controller answers on http://${to} and https://${to}${from ? `, no longer on ${from}: clients configured with ${from} must move to the new host` : ''}.`,
     ip && `nip.io resolves ${to} to ${ip} for any client that can reach public DNS.`,
     choice.className && choice.className !== x.className && `The ingress controller of class ${choice.className} serves it instead of ${x.className || 'the default class'}.`,
     secrets.length &&
-      `The TLS section names ${to} instead of ${from}: the certificate in the Secret ${words(secrets)} must cover it (cert-manager issues a new one when it manages the Secret).`,
+      (tls.mode === 'issuer'
+        ? `The TLS section names ${to} instead of ${from}: cert-manager issues a new certificate for ${to} from ${issuerWords(tls.issuer)} into the Secret ${words(
+            secrets
+          )}. Until it is ready, https://${to} has no valid certificate for that name: clients that verify certificates fail for a short while.`
+        : `The TLS section names ${to} instead of ${from}: the certificate in the Secret ${words(secrets)} must cover it.`),
+    tlsChanged && tls.mode === 'issuer' && issuedLine(after, host, tls.issuer, was),
+    tlsChanged &&
+      tls.mode === 'controller' &&
+      `https:// answers with the ingress controller's own certificate: the TLS section for ${host}${
+        was.mode === 'issuer' ? ` and the annotation naming ${issuerWords(was.issuer)} go, and cert-manager deletes the Certificate it made` : ' goes'
+      }.${left.length ? ` The TLS Secret ${words(left)} stays: delete it yourself once nothing uses it.` : ''}`,
     x.kind === 'handMade' &&
-      `${x.ingress.metadata.name} was made by hand: Cairn changes only its class, host and listed annotations, and leaves every other field as it is.`,
+      `${x.ingress.metadata.name} was made by hand: Cairn changes only its class, host, TLS and listed annotations, and leaves every other field as it is.`,
   ].filter((l): l is string => !!l);
 }
 
@@ -499,10 +824,12 @@ export function removeConsequences(store: Obj, x: Exposure): string[] {
   const n = store.metadata.name;
   const cluster = storeInfo(store, []).endpoints[0];
   const secrets = ((x.ingress.spec?.tls ?? []) as any[]).map(t => t?.secretName).filter(Boolean);
+  const certificate = x.tls.mode === 'issuer' ? tlsEntry(x.ingress, x.host)?.secretName : undefined;
   return [
     x.endpoints.length && `The ingress controller stops serving ${words(x.endpoints)}: clients outside the cluster that use them lose the store.`,
     `${n}, its buckets and its keys stay: bucket claims and object store users keep the Cluster endpoint${cluster ? ` ${cluster}` : ''}.`,
     x.kind === 'cairn' && `Expose can give ${n} an Exposure again later.`,
+    certificate && `cert-manager's Certificate ${certificate} goes with the Ingress, which owns it.`,
     secrets.length && `The TLS Secret ${words(secrets)} stays: delete it yourself once nothing uses it.`,
   ].filter((l): l is string => !!l);
 }
@@ -533,10 +860,15 @@ export function exposeConsequences(store: Obj, choice: ExposureChoice): string[]
   const h = choice.host;
   const cluster = storeInfo(store, []).endpoints[0];
   const ip = nipAddress(h);
+  // Read from the Ingress Expose creates, so a listed annotation that wins over the TLS choice is told as it is.
+  const ing = exposureIngress(store, choice);
+  const tls = servedTls(ing, h);
   return [
     `The ingress controller of class ${choice.className} answers on http://${h} and https://${h} and passes every request to the Service ${rgwServiceName(n)}, port http. Buckets are reached path-style: http://${h}/<bucket>.`,
     ip && `nip.io resolves ${h} to ${ip} for any client that can reach public DNS.`,
-    "No TLS section: https:// answers with the ingress controller's own certificate, and http:// keeps answering (no redirect, which would break uploads).",
+    tls.mode === 'issuer'
+      ? issuedLine(ing, h, tls.issuer, null)
+      : "No TLS section: https:// answers with the ingress controller's own certificate, and http:// keeps answering (no redirect, which would break uploads).",
     `${n} owns the Ingress: deleting ${n} deletes it.`,
     `Bucket claims and object store users keep the Cluster endpoint${cluster ? ` ${cluster}` : ''}: give the Exposed endpoint to clients outside the cluster yourself.`,
   ].filter((l): l is string => !!l);

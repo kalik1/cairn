@@ -168,7 +168,7 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
       return;
     }
     const done = await changeExposure(store, exposure, view.choice);
-    if (done === 'unchanged') setError('Nothing to change: edit the class, the host or the annotations first.');
+    if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate or the annotations first.');
     else if (done) close();
   };
   const ing = exposure?.ingress.metadata.name;
@@ -177,7 +177,7 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
       title={exposure ? `Change the Exposure ${ing}` : `Expose ${n}`}
       intro={
         exposure
-          ? `The Ingress ${ing}${exposure.kind === 'cairn' ? `, which ${n} owns,` : ', made by hand,'} routes ${exposure.host || 'any host'} to the gateways of ${n}. Change edits its class, host and annotations, and leaves every other field as it is.`
+          ? `The Ingress ${ing}${exposure.kind === 'cairn' ? `, which ${n} owns,` : ', made by hand,'} routes ${exposure.host || 'any host'} to the gateways of ${n}. Change edits its class, host, TLS certificate and annotations, and leaves every other field as it is.`
           : `An Exposure makes ${n} reachable from outside the cluster: the ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(n)} that the store owns. Bucket claims and users keep the Cluster endpoint.`
       }
       onClose={close}

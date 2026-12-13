@@ -219,3 +219,159 @@ export const SHARED_INGRESS: Obj = {
   },
   status: lb,
 };
+
+/*
+ * cert-manager v1 objects. lab-selfsigned was read on the k4all test
+ * cluster. The others are shaped by hand after cert-manager's v1 types
+ * (that cluster had no CA, ACME or namespaced issuer and no failing
+ * Certificate).
+ */
+const ready = (reason: string, message: string) => ({
+  conditions: [{ type: 'Ready', status: 'True', reason, message, observedGeneration: 1, lastTransitionTime: '2026-11-20T00:49:21Z' }],
+});
+
+export const SELFSIGNED_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'ClusterIssuer',
+  metadata: { name: 'lab-selfsigned', uid: '00000000-0000-4000-8000-000300000001', resourceVersion: '101', generation: 1 },
+  spec: { selfSigned: {} },
+  status: { conditions: [{ type: 'Ready', status: 'True', reason: 'IsReady', observedGeneration: 1, lastTransitionTime: '2026-11-20T00:49:21Z' }] },
+};
+
+export const CA_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'ClusterIssuer',
+  metadata: { name: 'lab-ca', uid: '00000000-0000-4000-8000-000500000010' },
+  spec: { ca: { secretName: 'lab-ca-key-pair' } },
+  status: ready('KeyPairVerified', 'Signing CA verified'),
+};
+
+/* Let's Encrypt, solving with HTTP-01 only. */
+export const ACME_HTTP01_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'ClusterIssuer',
+  metadata: { name: 'letsencrypt-http', uid: '00000000-0000-4000-8000-000500000011' },
+  spec: {
+    acme: {
+      server: 'https://acme-v02.api.letsencrypt.org/directory',
+      email: 'admin@example.org',
+      privateKeySecretRef: { name: 'letsencrypt-http-account' },
+      solvers: [{ http01: { ingress: { ingressClassName: 'traefik' } } }],
+    },
+  },
+  status: { acme: { uri: 'https://acme-v02.api.letsencrypt.org/acme/acct/000000' }, ...ready('ACMEAccountRegistered', 'The ACME account was registered with the ACME server') },
+};
+
+/* Let's Encrypt, solving with DNS-01 for example.org. */
+export const ACME_DNS01_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'ClusterIssuer',
+  metadata: { name: 'letsencrypt-dns', uid: '00000000-0000-4000-8000-000500000012' },
+  spec: {
+    acme: {
+      server: 'https://acme-v02.api.letsencrypt.org/directory',
+      email: 'admin@example.org',
+      privateKeySecretRef: { name: 'letsencrypt-dns-account' },
+      solvers: [{ dns01: { cloudflare: { apiTokenSecretRef: { name: 'cloudflare-token', key: 'api-token' } } }, selector: { dnsZones: ['example.org'] } }],
+    },
+  },
+  status: ready('ACMEAccountRegistered', 'The ACME account was registered with the ACME server'),
+};
+
+export const NOT_READY_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'ClusterIssuer',
+  metadata: { name: 'broken-ca', uid: '00000000-0000-4000-8000-000500000013' },
+  spec: { ca: { secretName: 'missing-key-pair' } },
+  status: {
+    conditions: [
+      {
+        type: 'Ready',
+        status: 'False',
+        reason: 'ErrGetKeyPair',
+        message: 'Error getting keypair for CA issuer: secrets "missing-key-pair" not found',
+        observedGeneration: 1,
+        lastTransitionTime: '2026-11-20T00:49:21Z',
+      },
+    ],
+  },
+};
+
+export const CLUSTER_ISSUERS: Obj[] = [SELFSIGNED_ISSUER, CA_ISSUER, ACME_HTTP01_ISSUER, ACME_DNS01_ISSUER, NOT_READY_ISSUER];
+
+/* An Issuer in the store's namespace. */
+export const STORE_NS_ISSUER: Obj = {
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'Issuer',
+  metadata: { name: 'storage-selfsigned', namespace: 'rook-ceph', uid: '00000000-0000-4000-8000-000500000014' },
+  spec: { selfSigned: {} },
+  status: ready('IsReady', ''),
+};
+
+/*
+ * The Certificate cert-manager's ingress-shim makes for Cairn's Exposure
+ * with an issuer: named after the TLS Secret, owned by the Ingress.
+ */
+const shimmed = (status: Obj['status']): Obj => ({
+  apiVersion: 'cert-manager.io/v1',
+  kind: 'Certificate',
+  metadata: {
+    name: 's3-test-store-tls',
+    namespace: 'rook-ceph',
+    uid: '00000000-0000-4000-8000-000500000020',
+    generation: 1,
+    ownerReferences: [
+      { apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', name: 's3-test-store', uid: '00000000-0000-4000-8000-000500000003', controller: true },
+    ],
+  },
+  spec: {
+    dnsNames: ['s3-test-store.192.0.2.10.nip.io'],
+    issuerRef: { group: 'cert-manager.io', kind: 'ClusterIssuer', name: 'lab-ca' },
+    secretName: 's3-test-store-tls',
+    usages: ['digital signature', 'key encipherment'],
+  },
+  status,
+});
+
+/* Ready: the status of the live Certificate guestbook/guestbook-tls of the k4all test cluster, on Cairn's name. */
+export const CERT_READY: Obj = shimmed({
+  conditions: [
+    {
+      type: 'Ready',
+      status: 'True',
+      reason: 'Ready',
+      message: 'Certificate is up to date and has not expired',
+      observedGeneration: 1,
+      lastTransitionTime: '2026-11-20T00:49:21Z',
+    },
+  ],
+  notAfter: '2027-02-18T00:49:21Z',
+  notBefore: '2026-11-20T00:49:21Z',
+  renewalTime: '2027-01-19T00:49:21Z',
+  revision: 1,
+});
+
+/* Just made: cert-manager is issuing it. */
+export const CERT_WAITING: Obj = shimmed({
+  conditions: [
+    { type: 'Ready', status: 'False', reason: 'DoesNotExist', message: 'Issuing certificate as Secret does not exist', observedGeneration: 1, lastTransitionTime: '2026-12-13T10:00:00Z' },
+    { type: 'Issuing', status: 'True', reason: 'DoesNotExist', message: 'Issuing certificate as Secret does not exist', observedGeneration: 1, lastTransitionTime: '2026-12-13T10:00:00Z' },
+  ],
+});
+
+/* The ACME order failed: cert-manager retries later, with a back-off. */
+export const CERT_FAILED: Obj = shimmed({
+  conditions: [
+    { type: 'Ready', status: 'False', reason: 'DoesNotExist', message: 'Issuing certificate as Secret does not exist', observedGeneration: 1, lastTransitionTime: '2026-12-13T10:00:00Z' },
+    {
+      type: 'Issuing',
+      status: 'False',
+      reason: 'Failed',
+      message: 'The certificate request has failed to complete and will be retried: Failed to wait for order resource "s3-test-store-tls-1-1234567890" to become ready: order is in "invalid" state',
+      observedGeneration: 1,
+      lastTransitionTime: '2026-12-13T10:05:00Z',
+    },
+  ],
+  lastFailureTime: '2026-12-13T10:05:00Z',
+  failedIssuanceAttempts: 1,
+});
