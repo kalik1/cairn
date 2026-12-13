@@ -1,9 +1,9 @@
 /*
  * One object store: gateways, the Cluster endpoint and the Exposed
- * endpoint (with Expose) on the band, then tabs for
- * the overview (pools, Rook resource, gateway pods), users (resources and
- * radosgw users, keys on request), buckets (radosgw-admin bucket stats) and
- * bucket claims.
+ * endpoints (its Exposures, with Expose, Change and Remove) on the band,
+ * then tabs for the overview (pools, Rook resource, gateway pods), users
+ * (resources and radosgw users, keys on request), buckets (radosgw-admin
+ * bucket stats) and bucket claims.
  */
 
 import Box from '@mui/material/Box';
@@ -11,11 +11,10 @@ import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import React from 'react';
 import { useCeph } from '../../api/ceph';
-import { ingressAttrs } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { deleteStore, deleteUser } from '../../api/objectOps';
 import { rookAttrs, useCan } from '../../api/permissions';
-import { exposeBlocker, storeExposures } from '../../model/exposure';
+import { storeDeleteConsequences } from '../../model/exposure';
 import { bytes, count, pct, plural } from '../../model/format';
 import {
   Bucket,
@@ -41,9 +40,10 @@ import { Mark, StateLabel } from '../../ui/Mark';
 import { useTokens } from '../../ui/useTokens';
 import { Conditions, PhaseLabel, PodList, podState } from '../cephfs/formkit';
 import { Go } from '../cephfs/fsParts';
-import { openCreateUser, openExpose } from './objDialogs';
+import { openCreateUser } from './objDialogs';
 import { ClaimsPanel, ClassesPanel } from './ObjectView';
 import { KeyCount, ShowKeys, StoreLive, useStoreLive } from './objParts';
+import { StoreExposures } from './StoreExposures';
 
 const TABS = ['overview', 'users', 'buckets', 'claims'] as const;
 type TabId = (typeof TABS)[number];
@@ -85,7 +85,8 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
       confirm({ infoOnly: true, title: `${name} cannot be deleted yet`, consequences: why });
       return;
     }
-    deleteStore(store, { onDone: () => nav.go('object') });
+    const ingresses = kube.ingresses.loaded && !kube.ingresses.error && !kube.ingresses.forbidden ? kube.ingresses.items : null;
+    deleteStore(store, { onDone: () => nav.go('object'), exposures: storeDeleteConsequences(store, ingresses) });
   };
 
   return (
@@ -169,7 +170,7 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
             </Box>
             <Box sx={{ minWidth: 0 }}>
               <Box sx={{ color: t.basaltMuted, fontSize: 12.5, mb: 0.25 }}>Exposed endpoint</Box>
-              <ExposedEndpoint store={store} deleting={deleting} />
+              <StoreExposures store={store} deleting={deleting} />
             </Box>
           </Box>
           <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: 2, pt: 1.5, borderTop: `1px solid ${t.basaltEdge}` }}>
@@ -198,45 +199,6 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
       {current === 'buckets' && <BucketsTab store={store} live={live} />}
       {current === 'claims' && <ClaimsTab store={store} />}
     </Page>
-  );
-}
-
-/* ---------------------------------------------------------- the Exposure */
-
-/** On the dark band: light text in both themes, readable when disabled. */
-const BAND_ACTION = {
-  color: '#E8EEF1',
-  borderColor: 'rgba(232,238,241,0.35)',
-  '&:hover': { borderColor: '#E8EEF1', background: 'rgba(255,255,255,0.06)' },
-  '&.Mui-disabled': { color: 'rgba(232,238,241,0.4)', borderColor: 'rgba(232,238,241,0.15)' },
-};
-
-/** The store's Exposed endpoints, or the Expose action when Cairn has not exposed it. */
-function ExposedEndpoint({ store, deleting }: { store: Obj; deleting: boolean }) {
-  const kube = useKube();
-  const t = useTokens();
-  const ns = store.metadata.namespace ?? kube.ns;
-  const canCreate = useCan(ingressAttrs('create', ns));
-  const list = kube.ingresses;
-  if (list.forbidden) return <Box sx={{ color: t.basaltMuted }}>Unknown: your role does not allow listing Ingresses in {ns}</Box>;
-  if (!list.loaded) return <Box sx={{ color: t.basaltMuted }}>Reading Ingresses…</Box>;
-  const exposed = storeExposures(store, list.items);
-  if (exposed.length)
-    return <Box sx={{ fontFamily: t.font.mono, overflowWrap: 'anywhere' }}>{exposed.flatMap(x => x.endpoints).join(', ')}</Box>;
-  const reason = deleting
-    ? 'Rook is deleting it'
-    : !canCreate
-    ? `Your role does not allow creating Ingresses in ${ns}: it takes cairn-admin there`
-    : exposeBlocker(store, list.items);
-  return (
-    <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center', flexWrap: 'wrap' }}>
-      <Box component="span" sx={{ color: t.basaltMuted }}>
-        Cairn has not exposed it
-      </Box>
-      <Action icon="mdi:earth" onClick={() => openExpose(store)} reason={reason} sx={BAND_ACTION}>
-        Expose
-      </Action>
-    </Box>
   );
 }
 

@@ -162,3 +162,44 @@ export const OTHER_STORE_INGRESS: Obj = {
   spec: { ingressClassName: 'traefik', rules: [rule('s3-other.192.0.2.10.nip.io', 'rook-ceph-rgw-other', { name: 'http' })] },
   status: lb,
 };
+
+/* An Ingress made by hand for test-store: its backend port by number, a cert-manager issuer and a TLS section, an annotation of its own. */
+export const HAND_MADE_INGRESS: Obj = {
+  apiVersion: 'networking.k8s.io/v1',
+  kind: 'Ingress',
+  metadata: {
+    name: 's3-public',
+    namespace: 'rook-ceph',
+    uid: '00000000-0000-4000-8000-000500000004',
+    resourceVersion: '504',
+    annotations: { 'cert-manager.io/cluster-issuer': 'lab-ca', 'team.example.org/owner': 'storage' },
+  },
+  spec: {
+    ingressClassName: 'traefik',
+    tls: [{ hosts: ['s3.example.org'], secretName: 's3-public-tls' }],
+    rules: [rule('s3.example.org', 'rook-ceph-rgw-test-store', { number: 80 })],
+  },
+  status: lb,
+};
+
+/* An Ingress made by hand that routes /s3 to test-store and everything else to the Ceph dashboard. */
+export const SHARED_INGRESS: Obj = {
+  apiVersion: 'networking.k8s.io/v1',
+  kind: 'Ingress',
+  metadata: { name: 'storage-tools', namespace: 'rook-ceph', uid: '00000000-0000-4000-8000-000500000005', resourceVersion: '505' },
+  spec: {
+    ingressClassName: 'traefik',
+    rules: [
+      {
+        host: 'tools.example.org',
+        http: {
+          paths: [
+            { path: '/s3', pathType: 'Prefix', backend: { service: { name: 'rook-ceph-rgw-test-store', port: { name: 'http' } } } },
+            { path: '/', pathType: 'Prefix', backend: { service: { name: 'rook-ceph-mgr-dashboard', port: { name: 'http-dashboard' } } } },
+          ],
+        },
+      },
+    ],
+  },
+  status: lb,
+};

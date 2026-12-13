@@ -58,7 +58,8 @@ export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
   });
 }
 
-export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void } = {}): Promise<boolean> {
+/** `exposures`: what goes with the store and what stays of its Exposures (storeDeleteConsequences in model/exposure). */
+export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void; exposures?: string[] } = {}): Promise<boolean> {
   const n = cr.metadata.name;
   const keep = !!cr.spec?.preservePoolsOnDelete;
   return previewChange({
@@ -71,6 +72,7 @@ export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
       `Rook stops the gateways and removes the Service ${rgwServiceName(n)}.`,
       keep ? 'preservePoolsOnDelete is set: the pools and their objects stay in Ceph.' : `Rook deletes the pools ${n}.rgw.*, and the realm, zone group and zone ${n}.`,
       'The shared pool .rgw.root stays: other stores use it.',
+      ...(o.exposures ?? []),
     ],
     typeToConfirm: n,
     action: 'Delete object store',

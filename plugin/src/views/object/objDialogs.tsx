@@ -6,10 +6,10 @@
 
 import Box from '@mui/material/Box';
 import React from 'react';
-import { exposeStore, useExposureContext } from '../../api/exposureOps';
+import { changeExposure, exposeStore, useExposureContext } from '../../api/exposureOps';
 import { useKube } from '../../api/kube';
 import { createBucketClass, createClaim, createStore, createUser } from '../../api/objectOps';
-import { exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
+import { changeForm, Exposure, exposureName, exposureView, NEW_EXPOSURE } from '../../model/exposure';
 import {
   bucketClaimObj,
   bucketClassObj,
@@ -116,23 +116,43 @@ function CreateStoreDialog({ close }: { close: () => void }) {
   );
 }
 
-function ExposeDialog({ close, store }: { close: () => void; store: Obj }) {
+/** Change an Exposure (Cairn's or made by hand); `host` replaces its host ("Update host"). */
+export const openChangeExposure = (store: Obj, x: Exposure, host?: string) =>
+  openForm(close => <ExposeDialog close={close} store={store} exposure={x} host={host} />);
+
+/** Expose a store, or, with `exposure`, change that Exposure. */
+function ExposeDialog({ close, store, exposure, host }: { close: () => void; store: Obj; exposure?: Exposure; host?: string }) {
   const n = store.metadata.name;
-  const ctx = useExposureContext({ name: n, namespace: store.metadata.namespace ?? '' });
-  const [form, setForm] = React.useState(NEW_EXPOSURE);
+  const base = useExposureContext({ name: n, namespace: store.metadata.namespace ?? '' });
+  const ctx = React.useMemo(() => (exposure ? { ...base, changing: exposure.ingress } : base), [base, exposure]);
+  const [form, setForm] = React.useState(() => (exposure ? changeForm(exposure, host) : NEW_EXPOSURE));
   const [tried, setTried] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
   const view = exposureView(form, ctx);
   const submit = async () => {
     setTried(true);
+    setError(null);
     if (Object.keys(view.problems).length) return;
-    if (await exposeStore(store, view.choice)) close();
+    if (!exposure) {
+      if (await exposeStore(store, view.choice)) close();
+      return;
+    }
+    const done = await changeExposure(store, exposure, view.choice);
+    if (done === 'unchanged') setError('Nothing to change: edit the class, the host or the annotations first.');
+    else if (done) close();
   };
+  const ing = exposure?.ingress.metadata.name;
   return (
     <FormDialog
-      title={`Expose ${n}`}
-      intro={`An Exposure makes ${n} reachable from outside the cluster: the ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(n)} that the store owns. Bucket claims and users keep the Cluster endpoint.`}
+      title={exposure ? `Change the Exposure ${ing}` : `Expose ${n}`}
+      intro={
+        exposure
+          ? `The Ingress ${ing}${exposure.kind === 'cairn' ? `, which ${n} owns,` : ', made by hand,'} routes ${exposure.host || 'any host'} to the gateways of ${n}. Change edits its class, host and annotations, and leaves every other field as it is.`
+          : `An Exposure makes ${n} reachable from outside the cluster: the ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(n)} that the store owns. Bucket claims and users keep the Cluster endpoint.`
+      }
       onClose={close}
       onSubmit={submit}
+      error={error}
     >
       <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} />
     </FormDialog>
