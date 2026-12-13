@@ -24,6 +24,7 @@ export function pluralOf(o: Obj): string {
     cephfilesystemsubvolumegroup: 'cephfilesystemsubvolumegroups',
     cephblockpoolradosnamespace: 'cephblockpoolradosnamespaces',
     objectbucketclaim: 'objectbucketclaims',
+    ingress: 'ingresses',
   };
   return special[k] ?? `${k}s`;
 }

@@ -55,9 +55,9 @@ Cairn is separate from Hangar and works on any cluster with Rook.
 
 | Role | Gives |
 |---|---|
-| `cairn-viewer` | What Kubernetes knows: Rook resources and their status (Rook's copy of Ceph health and capacity), StorageClasses, snapshot classes, volumes, CSI drivers, Rook pods and events |
+| `cairn-viewer` | What Kubernetes knows: Rook resources and their status (Rook's copy of Ceph health and capacity), StorageClasses, snapshot classes, volumes, CSI drivers, Rook pods and events, Ingresses and IngressClasses (object store Exposures) |
 | `cairn-editor` | + create, edit and delete Rook resources, StorageClasses, snapshot classes and VolumeSnapshots |
-| `cairn-admin` | (bind in the Rook namespace) + Ceph's live state and Ceph operations, through `pods/exec` in the Rook toolbox or operator pod; reading object store user keys on request |
+| `cairn-admin` | (bind in the Rook namespace) + Ceph's live state and Ceph operations, through `pods/exec` in the Rook toolbox or operator pod; reading object store user keys on request; exposing object stores (Ingresses in that namespace) |
 
 Exec in the Rook namespace holds the Ceph admin keyring: it is the Ceph
 administrator role, give it to storage administrators only. Without it

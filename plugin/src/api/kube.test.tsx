@@ -68,6 +68,8 @@ vi.mock('./resources', () =>
       'CephObjectZone',
       'CephRBDMirror',
       'CsiDriver',
+      'Ingress',
+      'IngressClass',
       'KubeEvent',
       'ObjectBucketClaim',
       'VolumeSnapshotClass',
@@ -130,6 +132,10 @@ describe('StorageClass and VolumeSnapshotClass lists', () => {
     });
     expect(text('sc')).toBe('');
     expect(text('vsc')).toBe('');
+  });
+
+  it("(Ingresses of the Rook namespace, the stores' Exposures, are watched too)", () => {
+    expect(h.opts.get('Ingress')).toEqual({ namespace: 'rook-ceph' });
   });
 
   it('(a polled list waits for its poll)', () => {

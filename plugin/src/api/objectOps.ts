@@ -10,7 +10,7 @@
  * the activity or kept anywhere else.
  */
 
-import { classStore, decodeCredentials, rgwArgs } from '../model/object';
+import { classStore, decodeCredentials, rgwArgs, rgwServiceName } from '../model/object';
 import { Obj } from '../model/types';
 import { previewChange } from '../ui/ChangeDialog';
 import { CephQuery } from './bridge';
@@ -49,7 +49,7 @@ export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
       `Rook creates a realm, zone group and zone named ${n}, and the pools ${n}.rgw.* (metadata, index, log…) with ${n}.rgw.buckets.data for objects.`,
       `It starts ${gw.instances ?? 1} S3 gateway pod${(gw.instances ?? 1) === 1 ? '' : 's'} on port ${gw.port ?? 80}${
         gw.resources?.requests?.memory ? `, ${(gw.instances ?? 1) === 1 ? 'asking' : 'each asking'} for ${gw.resources.requests.memory} of memory` : ''
-      }, behind the Service rook-ceph-rgw-${n}.`,
+      }, behind the Service ${rgwServiceName(n)}.`,
       cr.spec?.preservePoolsOnDelete
         ? 'Deleting the resource later keeps the pools and their objects.'
         : 'Deleting the resource later deletes its pools and every object in them.',
@@ -68,7 +68,7 @@ export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
     danger: !keep,
     warning: keep ? undefined : 'The store pools and every object in them will be deleted. This cannot be undone.',
     consequences: [
-      `Rook stops the gateways and removes the Service rook-ceph-rgw-${n}.`,
+      `Rook stops the gateways and removes the Service ${rgwServiceName(n)}.`,
       keep ? 'preservePoolsOnDelete is set: the pools and their objects stay in Ceph.' : `Rook deletes the pools ${n}.rgw.*, and the realm, zone group and zone ${n}.`,
       'The shared pool .rgw.root stays: other stores use it.',
     ],

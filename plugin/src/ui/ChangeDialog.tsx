@@ -59,6 +59,7 @@ export function actorNote(o: { apiVersion?: string; kind?: string } | null | und
   if (g === 'snapshot.storage.k8s.io') return 'The CSI driver takes or removes the Ceph snapshot.';
   if (g === 'storage.k8s.io') return 'The CSI driver uses it for new volumes; existing volumes keep what they were made with.';
   if (g === 'csi.ceph.io') return 'The Ceph-CSI operator applies it to the CSI drivers.';
+  if (g === 'networking.k8s.io') return 'The ingress controller of its class serves it.';
   return 'Kubernetes stores it.';
 }
 

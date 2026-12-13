@@ -1,7 +1,8 @@
 /*
  * The Kubernetes side Cairn reads: Rook's custom resources, the storage
  * objects backed by Ceph (StorageClasses, snapshot classes, PVs, PVCs),
- * Ceph-CSI drivers, the pods and events of the Rook namespace, nodes.
+ * Ceph-CSI drivers, the pods, events and Ingresses (object store
+ * Exposures) of the Rook namespace, IngressClasses, nodes.
  *
  * Lists that change often, and the classes a user waits for after making
  * one (StorageClasses, snapshot classes), are watched (Headlamp's list
@@ -30,6 +31,8 @@ import {
   CephObjectZone,
   CephRBDMirror,
   CsiDriver,
+  Ingress,
+  IngressClass,
   KubeEvent,
   ObjectBucketClaim,
   VolumeSnapshotClass,
@@ -79,6 +82,9 @@ export interface KubeData {
   /** Deployments and DaemonSets of the Rook namespace. */
   deployments: ListState;
   daemonSets: ListState;
+  /** Ingresses of the Rook namespace: object store Exposures. */
+  ingresses: ListState;
+  ingressClasses: ListState;
   refresh: () => void;
 }
 
@@ -147,6 +153,9 @@ const Lists = React.memo(function Lists({ onData, pick }: { onData: (d: Omit<Kub
   const events = useList(KubeEvent, { namespace: ns, refetchInterval: 15000 });
   const deployments = useList(R.Deployment, inNs);
   const daemonSets = useList(R.DaemonSet, inNs);
+  // Watched: a store shows its new Exposure at once.
+  const ingresses = useList(Ingress, { namespace: ns });
+  const ingressClasses = useList(IngressClass, { refetchInterval: 60000 });
 
   const data = React.useMemo(
     () => ({
@@ -177,6 +186,8 @@ const Lists = React.memo(function Lists({ onData, pick }: { onData: (d: Omit<Kub
       events: { ...events, items: [...events.items].sort(byTimeDesc) },
       deployments,
       daemonSets,
+      ingresses,
+      ingressClasses,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -207,6 +218,8 @@ const Lists = React.memo(function Lists({ onData, pick }: { onData: (d: Omit<Kub
       events,
       deployments,
       daemonSets,
+      ingresses,
+      ingressClasses,
     ]
   );
   React.useEffect(() => onData(data), [data, onData]);
@@ -246,6 +259,8 @@ function empty(cluster: string, refresh: () => void): KubeData {
     events: l,
     deployments: l,
     daemonSets: l,
+    ingresses: l,
+    ingressClasses: l,
     refresh,
   };
 }
@@ -287,4 +302,9 @@ function keepLoaded(prev: Data | null, next: Data): Data {
 export function useAllPods(enabled = true): ListState {
   const R = K8s.ResourceClasses as any;
   return useList(R.Pod, enabled ? { refetchInterval: 30000 } : { namespace: '__none__', refetchInterval: 600000 });
+}
+
+/** Every Ingress of the cluster, polled (duplicate hosts, k4all's dashboard host). Only mounted where needed. */
+export function useAllIngresses(enabled = true): ListState {
+  return useList(Ingress, enabled ? { refetchInterval: 30000 } : { namespace: '__none__', refetchInterval: 600000 });
 }
