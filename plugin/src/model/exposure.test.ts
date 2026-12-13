@@ -1319,6 +1319,18 @@ describe('virtual-host style from the store page: the change previews in a row',
       expect(text(s?.lines ?? [])).toMatch(/Add s3\.example\.net/);
     });
 
+    it("host change to the advertised endpoint's name: RGW accepts it (Rook adds it), so nothing is refused and no Add is promised", () => {
+      const advertised: Obj = {
+        ...VHOST_STORE,
+        spec: { ...VHOST_STORE.spec, hosting: { ...VHOST_STORE.spec.hosting, advertiseEndpoint: { dnsName: 's3.example.net', port: 443, useTls: true } } },
+      };
+      const p = changePlan(advertised, vhost, choiceOf(vhost, { host: 's3.example.net' }), [VHOST_INGRESS]);
+      expect(order(p)).toEqual(['ingress update', 'store update']);
+      expect(p.steps[1].warning).toBeUndefined();
+      expect(p.stopped?.title).not.toMatch(/RGW refuses/);
+      expect(text(p.stopped?.lines ?? [])).not.toMatch(/offers Add/);
+    });
+
     it('Remove: the Exposure is gone, the store still lists the names', () => {
       const s = removePlan(VHOST_STORE, vhost, []).stopped;
       expect(text(s?.lines ?? [])).toMatch(/Applied: .*Ingress s3-test-store/);

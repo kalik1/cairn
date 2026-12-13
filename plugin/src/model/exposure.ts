@@ -1021,14 +1021,20 @@ function exposureHosts(store: Obj, x: Exposure): string[] {
 /**
  * The hosts of the Exposure that RGW refuses: the store's list is set and
  * names them nowhere, nor does Rook add them. An Exposure that serves any
- * host has none to list. The one test the store page's warning, "Add" and
- * the change previews share.
+ * host has none to list. The store page's warning and "Add" use it.
  */
 function refusedHosts(store: Obj, x: Exposure): string[] {
   const names = dnsNamesOf(store);
-  if (!names.length) return [];
-  const accepted = [...names, ...namesRookAdds(store)];
-  return exposureHosts(store, x).filter(h => !accepted.includes(h));
+  return exposureHosts(store, x).filter(h => !rgwAccepts(store, names, h));
+}
+
+/**
+ * RGW accepts the host with `names` as the store's list: none listed (any
+ * host), listed, or a name Rook adds to a set list itself. The one test the
+ * store page's warning, "Add" and the change previews share.
+ */
+function rgwAccepts(store: Obj, names: string[], host: string): boolean {
+  return !names.length || names.includes(host) || namesRookAdds(store).includes(host);
 }
 
 /**
@@ -1180,7 +1186,7 @@ function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (Expos
   const listed = dnsNamesOf(storeFirst ? st.after : st.before);
   // What the Ingress serves once the first preview is applied, and whether RGW refuses it.
   const served = storeFirst ? servedHost(ingress.before) : servedHost(ingress.after);
-  const refused = !!served && listed.length > 0 && !listed.includes(served);
+  const refused = !!served && !rgwAccepts(store, listed, served);
   const ingressText =
     ingress.op === 'create'
       ? `the Ingress ${name} for ${words(ruleHosts(ingress.after))}`
@@ -1199,7 +1205,7 @@ function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (Expos
       `The store's preview follows: ${change}. That restarts the gateways of ${n}, and RGW refuses hosts not listed afterwards${
         !final.length
           ? ' (with none listed, it accepts any host)'
-          : lost && !final.includes(lost)
+          : lost && !rgwAccepts(store, final, lost)
           ? `, ${lost} among them: the other names keep the list set, so the Exposure stops answering until ${lost} is listed again`
           : ''
       }.`
