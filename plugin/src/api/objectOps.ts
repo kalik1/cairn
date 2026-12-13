@@ -159,7 +159,7 @@ export function createClaim(obc: Obj, sc: Obj | undefined, o: { refresh?: () => 
     target: `obc ${obc.metadata.namespace}/${obc.metadata.name}`,
     consequences: [
       `The provisioner creates a bucket${obc.spec?.bucketName ? ` ${obc.spec.bucketName}` : ` named ${obc.metadata.name}-<random>`} and a user that owns it.`,
-      `It writes the bucket's address to the ConfigMap ${obc.metadata.name} and its keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
+      `It writes the bucket name and the store's Cluster endpoint to the ConfigMap ${obc.metadata.name} and the keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
       sc?.reclaimPolicy === 'Retain' ? 'The StorageClass retains buckets: deleting the claim keeps the bucket.' : 'Deleting the claim later deletes the bucket and its objects.',
     ],
     onDone: after(o.refresh, o.onDone),

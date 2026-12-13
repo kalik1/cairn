@@ -1,4 +1,14 @@
-import { exposeBlocker, exposeConsequences, ExposureContext, exposureIngress, exposureView, k4allIngress, NEW_EXPOSURE, storeExposures } from './exposure';
+import {
+  exposeBlocker,
+  exposeConsequences,
+  ExposureContext,
+  exposureIngress,
+  exposureView,
+  k4allIngress,
+  NEW_EXPOSURE,
+  storeEndpoints,
+  storeExposures,
+} from './exposure';
 import {
   ARGO_INGRESS,
   CAIRN_INGRESS,
@@ -265,5 +275,27 @@ describe('what Expose means, for the change preview', () => {
   it('says where a nip.io host resolves', () => {
     expect(lines).toMatch(/nip\.io resolves .* to 192\.0\.2\.10/);
     expect(exposeConsequences(STORE, { className: 'nginx', host: 's3.example.org' }).join('\n')).not.toMatch(/nip\.io/);
+  });
+});
+
+describe('the endpoints shown for a store, its users and its bucket claims', () => {
+  it('are the Cluster endpoint Rook reports and the Exposed endpoints of its Exposures', () => {
+    expect(storeEndpoints(STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS, CAIRN_INGRESS])).toEqual({
+      cluster: ['http://rook-ceph-rgw-test-store.rook-ceph.svc:80'],
+      exposed: ['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io'],
+    });
+  });
+
+  it('have no Exposed endpoint when the store has no Exposure', () => {
+    expect(storeEndpoints(STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS]).exposed).toEqual([]);
+  });
+
+  it('list each Exposed endpoint once when two Exposures serve the same host', () => {
+    const twin = { ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, name: 's3-test-store-twin', uid: '00000000-0000-4000-8000-000500000009' } };
+    expect(storeEndpoints(STORE, [CAIRN_INGRESS, twin]).exposed).toEqual(['http://s3-test-store.192.0.2.10.nip.io', 'https://s3-test-store.192.0.2.10.nip.io']);
+  });
+
+  it('do not know the Exposed endpoints while the Ingresses cannot be read', () => {
+    expect(storeEndpoints(STORE, null)).toEqual({ cluster: ['http://rook-ceph-rgw-test-store.rook-ceph.svc:80'], exposed: null });
   });
 });

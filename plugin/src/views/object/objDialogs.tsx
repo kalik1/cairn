@@ -287,7 +287,7 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
   return (
     <FormDialog
       title="Create bucket claim"
-      intro="An ObjectBucketClaim asks for a bucket the way a PVC asks for a volume. The provisioner creates the bucket and a user, and writes the address and keys to a ConfigMap and a Secret named after the claim, for the app's pods."
+      intro="An ObjectBucketClaim asks for a bucket the way a PVC asks for a volume. The provisioner creates the bucket and a user, and writes the store's Cluster endpoint and the keys to a ConfigMap and a Secret named after the claim, for the app's pods."
       onClose={close}
       onSubmit={submit}
     >
