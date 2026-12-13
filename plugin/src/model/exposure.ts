@@ -101,14 +101,38 @@ export function storeExposures(store: Obj, ingresses: Obj[]): Exposure[] {
  */
 export function exposeBlocker(store: Obj, ingresses: Obj[]): string | null {
   const n = store.metadata.name;
-  const ns = store.metadata.namespace;
   if (storeExposures(store, ingresses).length) return `${n} already has Cairn's Exposure ${exposureName(n)}`;
-  if (!Number(store.spec?.gateway?.port))
-    return `${n} serves HTTPS only: its Service ${rgwServiceName(n)} has no http port to route to. Set a gateway port on the store first`;
+  const https = httpsOnly(store);
+  if (https) return https;
   if (!store.metadata.uid) return 'The store was read without its uid, which the owner reference needs: reload the page';
-  const taken = ingresses.find(i => i.metadata.namespace === ns && i.metadata.name === exposureName(n));
-  if (taken) return `The Ingress ${ns}/${exposureName(n)} already exists and is not Cairn's Exposure of ${n}: rename or remove it first`;
+  const held = nameHolder(store, ingresses);
+  if (held) return `The Ingress ${held} already exists and is not Cairn's Exposure of ${n}: rename or remove it first`;
   return null;
+}
+
+/**
+ * Why the create-store form cannot expose the store it is about to create,
+ * or null. The store does not exist yet, so any Ingress named `s3-<store>`
+ * in its namespace is in the way: one made by hand, or one an earlier store
+ * of that name left to the garbage collector.
+ */
+export function exposeOnCreateBlocker(cr: Obj, ingresses: Obj[]): string | null {
+  const held = nameHolder(cr, ingresses);
+  if (held) return `The Ingress ${held} already exists: remove it, or create the store without an Exposure`;
+  return httpsOnly(cr);
+}
+
+/** The Exposure routes to the Service port named `http`, which Rook adds only when the store has a gateway port. */
+function httpsOnly(store: Obj): string | null {
+  const n = store.metadata.name;
+  return Number(store.spec?.gateway?.port) ? null : `${n} serves HTTPS only: its Service ${rgwServiceName(n)} has no http port to route to. Set a gateway port on the store first`;
+}
+
+/** "namespace/name" of the Ingress that holds the name `s3-<store>` in the store's namespace. */
+function nameHolder(store: Obj, ingresses: Obj[]): string | null {
+  const ns = store.metadata.namespace;
+  const name = exposureName(store.metadata.name);
+  return ingresses.some(i => i.metadata.namespace === ns && i.metadata.name === name) ? `${ns}/${name}` : null;
 }
 
 /* ------------------------------------------------------- the host */

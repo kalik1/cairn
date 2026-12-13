@@ -26,6 +26,22 @@ export const STORE: Obj = {
   },
 };
 
+/**
+ * test-store as the API server answers the create-store form's POST: the
+ * form's CephObjectStore with a uid, before Rook reports any status.
+ */
+export const CREATED_STORE: Obj = {
+  apiVersion: 'ceph.rook.io/v1',
+  kind: 'CephObjectStore',
+  metadata: { name: 'test-store', namespace: 'rook-ceph', uid: '00000000-0000-4000-8000-000500000009', resourceVersion: '509', generation: 1, creationTimestamp: '2026-12-13T10:00:00Z' },
+  spec: {
+    metadataPool: { failureDomain: 'host', replicated: { size: 3 } },
+    dataPool: { failureDomain: 'host', replicated: { size: 3 } },
+    preservePoolsOnDelete: true,
+    gateway: { port: 80, instances: 1, resources: { requests: { cpu: '500m', memory: '1Gi' }, limits: { memory: '2Gi' } } },
+  },
+};
+
 /** A store whose gateways serve HTTPS only: its Service has no `http` port. */
 export const HTTPS_ONLY_STORE: Obj = {
   ...STORE,

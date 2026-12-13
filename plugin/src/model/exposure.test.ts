@@ -1,7 +1,18 @@
-import { exposeBlocker, exposeConsequences, ExposureContext, exposureIngress, exposureView, k4allIngress, NEW_EXPOSURE, storeExposures } from './exposure';
+import {
+  exposeBlocker,
+  exposeConsequences,
+  exposeOnCreateBlocker,
+  ExposureContext,
+  exposureIngress,
+  exposureView,
+  k4allIngress,
+  NEW_EXPOSURE,
+  storeExposures,
+} from './exposure';
 import {
   ARGO_INGRESS,
   CAIRN_INGRESS,
+  CREATED_STORE,
   HEADLAMP_INGRESS,
   HTTPS_ONLY_STORE,
   K4ALL_CLASSES,
@@ -10,6 +21,7 @@ import {
   OTHER_STORE_INGRESS,
   STORE,
 } from './exposure.fixtures';
+import { DEFAULT_STORE_FORM, objectStoreCR } from './object';
 
 const TEST_STORE = { name: 'test-store', namespace: 'rook-ceph' };
 
@@ -265,5 +277,35 @@ describe('what Expose means, for the change preview', () => {
   it('says where a nip.io host resolves', () => {
     expect(lines).toMatch(/nip\.io resolves .* to 192\.0\.2\.10/);
     expect(exposeConsequences(STORE, { className: 'nginx', host: 's3.example.org' }).join('\n')).not.toMatch(/nip\.io/);
+  });
+});
+
+describe('exposing a store while creating it', () => {
+  /* The store the create-store form is about to create: it does not exist yet, so it has no uid. */
+  const NEW_STORE = objectStoreCR({ ...DEFAULT_STORE_FORM, name: 'test-store' });
+
+  it('can, when no Ingress holds the name s3-<store> in its namespace', () => {
+    expect(exposeOnCreateBlocker(NEW_STORE, [...K4ALL_INGRESSES, OTHER_STORE_INGRESS])).toBeNull();
+    expect(exposeOnCreateBlocker(NEW_STORE, [{ ...CAIRN_INGRESS, metadata: { ...CAIRN_INGRESS.metadata, namespace: 'apps' } }])).toBeNull();
+  });
+
+  it('cannot while an Ingress holds the name s3-<store>, even one an earlier store of that name owned', () => {
+    const handMade = { ...CAIRN_INGRESS, metadata: { name: 's3-test-store', namespace: 'rook-ceph', uid: 'x' } };
+    expect(exposeOnCreateBlocker(NEW_STORE, [handMade])).toMatch(/rook-ceph\/s3-test-store/);
+    expect(exposeOnCreateBlocker(NEW_STORE, [CAIRN_INGRESS])).toMatch(/rook-ceph\/s3-test-store/);
+  });
+
+  it('exposes the store the API server just created, owned through the uid of its answer', () => {
+    const { choice } = exposureView(NEW_EXPOSURE, onK4all());
+    expect(exposeBlocker(CREATED_STORE, K4ALL_INGRESSES)).toBeNull();
+    const ing = exposureIngress(CREATED_STORE, choice);
+    expect(ing.metadata.ownerReferences).toEqual([{ apiVersion: 'ceph.rook.io/v1', kind: 'CephObjectStore', name: 'test-store', uid: '00000000-0000-4000-8000-000500000009' }]);
+    expect(storeExposures(CREATED_STORE, [ing]).map(x => x.host)).toEqual(['s3-test-store.192.0.2.10.nip.io']);
+  });
+
+  it('says bucket claims keep the Cluster endpoint before Rook reports it', () => {
+    const lines = exposeConsequences(CREATED_STORE, exposureView(NEW_EXPOSURE, onK4all()).choice).join('\n');
+    expect(lines).toContain('keep the Cluster endpoint: give the Exposed endpoint');
+    expect(lines).not.toMatch(/undefined/);
   });
 });
