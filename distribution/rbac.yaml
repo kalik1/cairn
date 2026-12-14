@@ -5,7 +5,10 @@
 #                  snapshot classes, volumes, CSI drivers, Rook pods and events,
 #                  Ingresses and IngressClasses (object store Exposures),
 #                  cert-manager's ClusterIssuers, Issuers and Certificates (the
-#                  TLS choices of an Exposure and its certificate's state).
+#                  TLS choices of an Exposure and its certificate's state),
+#                  k4all's ClusterConfig (on k4all, the ingress domain and
+#                  class the operator publishes in its status, for an
+#                  Exposure's default host; the rule grants nothing elsewhere).
 #                  No live Ceph state, no operations.
 #   cairn-editor   + creates, edits and deletes Rook resources (pools, file
 #                  systems, object stores, users, clients…), StorageClasses,
@@ -53,6 +56,9 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [cert-manager.io]
     resources: [clusterissuers, issuers, certificates]
+    verbs: [get, list, watch]
+  - apiGroups: [k4all.magesgate.com]
+    resources: [clusterconfigs]
     verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [deployments, daemonsets, replicasets]

@@ -148,6 +148,28 @@ export const VM_INGRESS: Obj = {
 /* The Ingresses of a k4all test cluster other than Cairn's. */
 export const K4ALL_INGRESSES: Obj[] = [ARGO_INGRESS, HEADLAMP_INGRESS, VM_INGRESS];
 
+/* k4all's ClusterConfig as operators up to v0.7.2 report it: no status.ingress (spec left out). */
+export const OLD_CLUSTER_CONFIG: Obj = {
+  apiVersion: 'k4all.magesgate.com/v1alpha1',
+  kind: 'ClusterConfig',
+  metadata: { name: 'k4all-cluster-config', uid: '00000000-0000-4000-8000-000600000001', resourceVersion: '601', generation: 4 },
+  status: {
+    activeCNI: 'cilium',
+    conditions: [{ type: 'Reconciled', status: 'True', reason: 'Reconciled', lastTransitionTime: '2026-12-01T10:00:00Z' }],
+    lastReconcileTime: '2026-12-13T09:00:00Z',
+    observedGeneration: 4,
+  },
+};
+
+/* The same ClusterConfig once the operator publishes where its ingress controller answers (k4all-operator#129, k4all ADR-0013). */
+export const CLUSTER_CONFIG: Obj = {
+  ...OLD_CLUSTER_CONFIG,
+  status: { ...OLD_CLUSTER_CONFIG.status, ingress: { ip: '192.0.2.10', domain: '192.0.2.10.nip.io', className: 'traefik' } },
+};
+
+/** The ClusterConfig with its status.ingress replaced: a domain the admin chose (k4all-operator#131), another class. */
+export const clusterConfigWith = (ingress: Record<string, string> | undefined): Obj => ({ ...CLUSTER_CONFIG, status: { ...CLUSTER_CONFIG.status, ingress } });
+
 /* Cairn's Exposure of test-store, as the API server returns it. */
 export const CAIRN_INGRESS: Obj = {
   apiVersion: 'networking.k8s.io/v1',

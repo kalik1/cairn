@@ -69,7 +69,7 @@ export function ExposeFields({
           value={form.host ?? choice.host}
           onChange={host => onChange({ ...form, host })}
           problem={showProblems || form.host !== null ? problems.host : null}
-          help={prefilled ? 'nip.io resolves it to the ingress address by itself' : `A name your DNS points at the ingress controller, such as ${view.placeholder}`}
+          help={prefilled ? "Under k4all's ingress domain, which leads to its ingress controller" : `A name your DNS points at the ingress controller, such as ${view.placeholder}`}
           placeholder={view.placeholder}
           mono
         />

@@ -4,17 +4,18 @@
  * Ingress `s3-<store>` in the store's namespace that the CephObjectStore
  * owns. Pure: plain objects in, plain objects out, no API calls.
  *
- * It answers which address and class are k4all's, the Exposures of a
+ * It answers which ingress domain and class are k4all's, the Exposures of a
  * store (Cairn's, made by hand, shared) with their TLS read back, the
  * default host, the Expose and Change form's state (prefill, problems,
  * warnings, TLS choices from cert-manager's issuers, extra annotations),
  * the Ingress to create, the Ingress after a change (patched field by
- * field), a stale nip.io host, the state of an issuer's certificate, and
- * what creating, changing, removing an Exposure or deleting the store
- * means. Virtual-host style buckets add a rule for `*.<host>` and list the
- * host, with the Service's in-cluster names, in the store's accepted host
- * names (hosting.dnsNames); a change that touches both the store and the
- * Ingress is two change previews in a row, in the order the plans say.
+ * field), a host under an older k4all ingress domain, the state of an
+ * issuer's certificate, and what creating, changing, removing an Exposure
+ * or deleting the store means. Virtual-host style buckets add a rule for
+ * `*.<host>` and list the host, with the Service's in-cluster names, in the
+ * store's accepted host names (hosting.dnsNames); a change that touches
+ * both the store and the Ingress is two change previews in a row, in the
+ * order the plans say.
  * Once that list is set RGW refuses every host it does not name: an
  * Exposure of any kind with a host missing gets a warning, and "Add" lists
  * its missing hosts, and only them (one preview, on the store).
@@ -27,62 +28,52 @@ import { rgwServiceName, storeInfo } from './object';
 import { updatePatch } from './patch';
 import { Obj } from './types';
 
-/* --------------------------------------------- k4all's ingress address */
+/* ---------------------------------------------- k4all's ingress domain */
 
-/** On Headlamp's Ingress, the host the k4all operator gave the dashboard: `dashboard.<IP>.nip.io`. */
+/** On Headlamp's Ingress, the host the k4all operator gave the dashboard: always `dashboard.<ingress domain>` (k4all ADR-0013). */
 const K4ALL_DASHBOARD_HOST = 'k4all.magesgate.com/dashboard-host';
+const DASHBOARD_PREFIX = 'dashboard.';
 /** Headlamp's Ingress, which the k4all operator annotates: named after the Helm release, in the namespace k4all runs Headlamp in (headlamp by default). */
 const K4ALL_HEADLAMP_INGRESS = 'headlamp';
-/** k4all's IngressClass until the operator publishes it (k4all-operator#129). */
+/** k4all's IngressClass when the operator does not publish it (operators up to v0.7.2). */
 const K4ALL_CLASS = 'traefik';
 
 export interface K4allIngress {
-  /** The IPv4 address k4all's ingress controller answers on; null when unknown or not on k4all. */
-  address: string | null;
+  /** k4all's ingress domain: routes on its ingress controller are named `<name>.<domain>`. Null when unknown or not on k4all. */
+  domain: string | null;
   /** k4all's IngressClass; null when not on k4all. */
   className: string | null;
 }
 
-/** An IPv4 address in dotted form, or null. */
-function ipv4(s: string): string | null {
-  const parts = s.split('.');
-  if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return null;
-  return parts.map(Number).join('.');
-}
+/** A DNS name an Ingress rule's host can end with, or null. */
+const domainName = (s: unknown): string | null => (typeof s === 'string' && s && !hostProblem(s) ? s : null);
 
-/** Ranges no public server reaches: RFC 1918, shared address space (RFC 6598), loopback, link-local. */
-const PRIVATE_RANGES: [string, number][] = [
-  ['10.0.0.0', 8],
-  ['172.16.0.0', 12],
-  ['192.168.0.0', 16],
-  ['100.64.0.0', 10],
-  ['127.0.0.0', 8],
-  ['169.254.0.0', 16],
-];
-
-const ipNumber = (ip: string): number => ip.split('.').reduce((n, p) => n * 256 + Number(p), 0);
-
-function isPrivateIpv4(ip: string): boolean {
-  const n = ipNumber(ip);
-  return PRIVATE_RANGES.some(([base, bits]) => Math.floor(n / 2 ** (32 - bits)) === Math.floor(ipNumber(base) / 2 ** (32 - bits)));
+/** The ingress domain inside the dashboard host on Headlamp's Ingress: the host without `dashboard.`. */
+function dashboardDomain(ingresses: Obj[]): string | null {
+  for (const i of ingresses) {
+    if (i.metadata.name !== K4ALL_HEADLAMP_INGRESS) continue;
+    const host = i.metadata.annotations?.[K4ALL_DASHBOARD_HOST] ?? '';
+    const domain = host.startsWith(DASHBOARD_PREFIX) ? domainName(host.slice(DASHBOARD_PREFIX.length)) : null;
+    if (domain) return domain;
+  }
+  return null;
 }
 
 /**
- * Which address and class are k4all's. Everything that needs them reads
- * them here, so the source can move to the operator's ClusterConfig status
- * (k4all-operator#129) in one place. Today: the address inside the
- * dashboard host on Headlamp's Ingress, and the class `traefik`.
+ * Which domain and class are k4all's. Everything that needs them reads
+ * them here. The operator publishes both in its ClusterConfig status
+ * (status.ingress.domain and .className, k4all-operator#129); Cairn never
+ * builds a nip.io name itself (k4all ADR-0013). An operator that does not
+ * publish them (up to v0.7.2, or no ingress IP found), or a ClusterConfig
+ * Cairn cannot read (null): the dashboard host on Headlamp's Ingress
+ * without `dashboard.`, and the class `traefik`. Each field falls back on
+ * its own.
  */
-export function k4allIngress(o: { k4all: boolean; ingresses: Obj[] }): K4allIngress {
-  if (!o.k4all) return { address: null, className: null };
-  let address: string | null = null;
-  for (const i of o.ingresses) {
-    if (i.metadata.name !== K4ALL_HEADLAMP_INGRESS) continue;
-    const m = /^dashboard\.(.+)\.nip\.io$/.exec(i.metadata.annotations?.[K4ALL_DASHBOARD_HOST] ?? '');
-    address = m ? ipv4(m[1]) : null;
-    if (address) break;
-  }
-  return { address, className: K4ALL_CLASS };
+export function k4allIngress(o: { k4all: boolean; clusterConfig?: Obj | null; ingresses: Obj[] }): K4allIngress {
+  if (!o.k4all) return { domain: null, className: null };
+  const published = o.clusterConfig?.status?.ingress;
+  const className = typeof published?.className === 'string' && published.className ? published.className : K4ALL_CLASS;
+  return { domain: domainName(published?.domain) ?? dashboardDomain(o.ingresses), className };
 }
 
 /* ---------------------------------------------- the Exposures of a store */
@@ -348,12 +339,36 @@ export function certificateState(x: Exposure, certificates: CertList): Certifica
 /* ------------------------------------------------------- the host */
 
 /**
- * The host Cairn proposes: `s3-<store>.<IP>.nip.io` on k4all while k4all's
- * class is selected (nip.io resolves it to the address by itself), else
- * none: Cairn never guesses an address that may not answer.
+ * The host Cairn proposes: `s3-<store>.<domain>` under k4all's ingress
+ * domain while k4all's class is selected, else none: Cairn never guesses
+ * an address that may not answer.
  */
 export function defaultHost(storeName: string, k4all: K4allIngress, className: string): string {
-  return storeName && k4all.address && className === k4all.className ? `${exposureName(storeName)}.${k4all.address}.nip.io` : '';
+  return storeName && k4all.domain && className === k4all.className ? `${exposureName(storeName)}.${k4all.domain}` : '';
+}
+
+/** An IPv4 address in dotted form, or null. */
+function ipv4(s: string): string | null {
+  const parts = s.split('.');
+  if (parts.length !== 4 || !parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return null;
+  return parts.map(Number).join('.');
+}
+
+/** Ranges no public server reaches: RFC 1918, shared address space (RFC 6598), loopback, link-local. */
+const PRIVATE_RANGES: [string, number][] = [
+  ['10.0.0.0', 8],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+];
+
+const ipNumber = (ip: string): number => ip.split('.').reduce((n, p) => n * 256 + Number(p), 0);
+
+function isPrivateIpv4(ip: string): boolean {
+  const n = ipNumber(ip);
+  return PRIVATE_RANGES.some(([base, bits]) => Math.floor(n / 2 ** (32 - bits)) === Math.floor(ipNumber(base) / 2 ** (32 - bits)));
 }
 
 const LABEL = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
@@ -384,22 +399,27 @@ function usedHosts(ingresses: Obj[], except?: Obj | null): Map<string, string> {
   return out;
 }
 
+const NIP_SUFFIX = '.nip.io';
+
+/** The form of every ingress domain k4all published before the admin could choose one (k4all-operator#131): `<IPv4>.nip.io`. */
+const isEarlierK4allDomain = (domain: string): boolean => domain.endsWith(NIP_SUFFIX) && !!ipv4(domain.slice(0, -NIP_SUFFIX.length));
+
 /**
- * A host Cairn proposed on k4all, `s3-<store>.<IP>.nip.io`, whose address
- * is no longer k4all's ingress address: nip.io still resolves it, to an
- * address the ingress controller has left. Returns the warning and the
- * host with the current address, for "Update host"; null otherwise. Cairn
- * never changes the host on its own: clients are configured with it.
+ * A host Cairn proposed under an earlier ingress domain of k4all's,
+ * `s3-<store>.<IPv4>.nip.io`, that is not under k4all's ingress domain
+ * now: the host is compared with the domain, never with an IP. Any other
+ * host is a name of the admin's own. Returns the warning and the host
+ * under the domain, for "Update host"; null otherwise. Cairn never changes
+ * the host on its own: clients are configured with it.
  */
 export function staleHost(x: Exposure, storeName: string, k4all: K4allIngress): { host: string; text: string } | null {
   const prefix = `${exposureName(storeName)}.`;
-  if (!k4all.address || !x.host.startsWith(prefix)) return null;
-  const m = /^(.+)\.nip\.io$/.exec(x.host.slice(prefix.length));
-  const old = m ? ipv4(m[1]) : null;
-  if (!old || old === k4all.address) return null;
+  if (!k4all.domain || !x.host.startsWith(prefix)) return null;
+  const under = x.host.slice(prefix.length);
+  if (under === k4all.domain || !isEarlierK4allDomain(under)) return null;
   return {
-    host: `${prefix}${k4all.address}.nip.io`,
-    text: `${x.host} resolves to ${old}, but k4all's ingress controller now answers on ${k4all.address}: clients outside the cluster no longer reach the store there. Cairn does not change it on its own, because clients are configured with this host.`,
+    host: `${prefix}${k4all.domain}`,
+    text: `${x.host} is under ${under}, but k4all's ingress domain is now ${k4all.domain}: clients outside the cluster reach the store on this host only while ${under} still leads to k4all's ingress controller. Cairn does not change it on its own, because clients are configured with this host.`,
   };
 }
 

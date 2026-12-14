@@ -309,7 +309,7 @@ export function useAllPods(enabled = true): ListState {
   return useList(R.Pod, enabled ? { refetchInterval: 30000 } : { namespace: '__none__', refetchInterval: 600000 });
 }
 
-/** Every Ingress of the cluster, polled (duplicate hosts, k4all's dashboard host). Only mounted where needed. */
+/** Every Ingress of the cluster, polled (duplicate hosts; k4all's dashboard host while the operator publishes no ingress domain). Only mounted where needed. */
 export function useAllIngresses(enabled = true): ListState {
   return useList(Ingress, enabled ? { refetchInterval: 30000 } : { namespace: '__none__', refetchInterval: 600000 });
 }
