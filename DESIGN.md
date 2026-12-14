@@ -157,7 +157,8 @@ one word, the live stamp and refresh; below it the views.
   store's Exposures (`model/exposure.ts`): Cairn's Ingress, which the store
   owns, and Ingresses made by hand, with Expose, Change, Remove, TLS from a
   cert-manager issuer, virtual-host style buckets (the store's
-  `hosting.dnsNames` too) and a warning with "Add" on a host RGW refuses.
+  `hosting.dnsNames` too, as for a new host a set list lacks) and a warning
+  with "Add" on a host RGW refuses.
   The Exposed endpoint is shown next to the Cluster endpoint wherever an
   address is (ADR-0001: Cairn never advertises it).
 - **Kubernetes** (`/ceph/kubernetes/<tab>`): storage classes (and the wizard),

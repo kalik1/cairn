@@ -1166,16 +1166,54 @@ function storeStep(
   if (listedBefore === listedAfter) return null;
   const after = dnsNamesUpdate(store, { add: listedAfter ?? undefined, remove: listedBefore ?? undefined });
   if (!after) return null;
+  return { target: 'store', op: 'update', before: store, after, consequences: dnsNamesConsequences(store, after, withIngress(ingresses, ingress)) };
+}
+
+/** The store's Ingresses with the Exposure's as it will be (none once removed), for the hosts RGW refuses afterwards. */
+function withIngress(ingresses: Obj[] | null, ingress: { before: Obj | null; after: Obj | null }): Obj[] {
   const { before: old, after: now } = ingress;
-  const others = [...(ingresses ?? []).filter(i => !(old && sameObject(i, old)) && !(now && sameObject(i, now))), ...(now ? [now] : [])];
-  return { target: 'store', op: 'update', before: store, after, consequences: dnsNamesConsequences(store, after, others) };
+  return [...(ingresses ?? []).filter(i => !(old && sameObject(i, old)) && !(now && sameObject(i, now))), ...(now ? [now] : [])];
+}
+
+/**
+ * The store's preview for a host the Exposure is about to serve, with
+ * virtual-host style off: when the store's hosting.dnsNames is set and RGW
+ * would refuse the host, it joins the list after every entry, and nothing
+ * else (as "Add" does: the list is set already, and Cairn widens it no
+ * further). Null while RGW accepts the host: no list (any host, and an
+ * unset list stays unset), listed, or a name Rook adds itself.
+ */
+function hostStep(
+  store: Obj,
+  host: string | null,
+  ingresses: Obj[] | null,
+  ingress: { before: Obj | null; after: Obj | null }
+): (ExposureStep & StoreStep) | null {
+  const names = dnsNamesOf(store);
+  if (!host || rgwAccepts(store, names, host)) return null;
+  const after = withDnsNames(store, [...names, host]);
+  const n = store.metadata.name;
+  return {
+    target: 'store',
+    op: 'update',
+    before: store,
+    after,
+    consequences: [
+      `The hosting.dnsNames of ${n} is set and does not list ${host}, which the Ingress ${
+        (ingress.after ?? ingress.before)?.metadata.name
+      } serves: RGW would refuse requests for it. ${host} joins the list, after the entries listed; nothing else changes.`,
+      ...dnsNamesConsequences(store, after, withIngress(ingresses, ingress)),
+    ],
+  };
 }
 
 /**
  * The two previews in a row. The order follows one rule: the wildcard rule
  * exists only while RGW lists the host, so the store goes first when the
  * option turns on; otherwise (off, a host change, Remove) the Ingress goes
- * first. Each preview says what the other does, and `stopped` what was
+ * first. With the option off, a host a set list lacks (hostStep) is listed
+ * first too: the step only adds, so nothing RGW accepts is taken away in
+ * between. Each preview says what the other does, and `stopped` what was
  * applied and what was not when the second is not applied.
  */
 function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (ExposureStep & StoreStep) | null, storeFirst: boolean): ExposurePlan {
@@ -1193,10 +1231,20 @@ function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (Expos
       : ingress.op === 'delete'
       ? `the removal of the Ingress ${name}`
       : `the change of the Ingress ${name}, which then serves ${words(ruleHosts(ingress.after))}`;
+  // Store first: the host the Ingress serves once both are applied. With virtual-host style the wildcard rule needs it listed; without, the host itself does once the list is set.
+  const host = servedHost(ingress.after) ?? '';
+  const vhost = !!ingress.after && readVirtualHost(ingress.after);
   if (storeFirst) {
-    const host = servedHost(ingress.after) ?? '';
-    st.consequences.push(`The Ingress's preview follows: ${ingressText}. The rule for ${wildcard(host)} exists only while RGW lists ${host}, so the store goes first.`);
-    ingress.consequences.push(`Since the previous preview the hosting.dnsNames of ${n} lists ${host}, so RGW takes the bucket from the host in http://<bucket>.${host}.`);
+    st.consequences.push(
+      `The Ingress's preview follows: ${ingressText}. ${
+        vhost ? `The rule for ${wildcard(host)} exists only while RGW lists ${host}` : `RGW accepts ${host} only once the list names it`
+      }, so the store goes first.`
+    );
+    ingress.consequences.push(
+      `Since the previous preview the hosting.dnsNames of ${n} lists ${host}, so ${
+        vhost ? `RGW takes the bucket from the host in http://<bucket>.${host}` : 'RGW accepts requests for it'
+      }.`
+    );
   } else {
     // Other names keep the list set without the Exposure's own host: RGW refuses it once both previews are applied.
     const final = dnsNamesOf(st.after);
@@ -1217,40 +1265,51 @@ function planInOrder(store: Obj, ingress: ExposureStep & IngressStep, st: (Expos
   const lines = [
     `Applied: ${storeFirst ? change : ingressText}.`,
     `Not applied: ${storeFirst ? ingressText : change}.`,
-    refused
+    // Store first only adds: a host RGW refuses there was refused before, and the Ingress's preview moves away from it.
+    refused && storeFirst
+      ? `RGW still refuses ${served}, which the Ingress ${name} serves: the hosting.dnsNames of ${n} does not list it.`
+      : refused
       ? `RGW refuses ${served}, which the Ingress ${name} serves, until the hosting.dnsNames of ${n} lists it: clients outside the cluster get errors there. Add ${served} to it to finish: the store page warns on the Exposure ${name} and offers Add.`
       : served && `${n} keeps answering on ${served}.`,
     storeFirst
-      ? `${ingress.op === 'create' ? `Expose ${n}` : `Change the Exposure ${name}`} again to finish: the names are listed already, so only the Ingress's preview follows.`
+      ? `${ingress.op === 'create' ? `Expose ${n}` : `Change the Exposure ${name}`} again to finish: ${
+          vhost ? 'the names are' : `${host} is`
+        } listed already, so only the Ingress's preview follows.`
       : !refused && kept.length > 0 &&
         `The hosting.dnsNames of ${n} still lists ${words(kept)}, so RGW keeps refusing hosts it does not list. Remove ${
           kept.length === 1 ? 'it' : 'them'
         } from the store yourself once nothing needs ${kept.length === 1 ? 'it' : 'them'}.`,
   ].filter((l): l is string => !!l);
-  const title = refused
-    ? `RGW refuses ${served}`
-    : storeFirst
+  const title = storeFirst
     ? `The Ingress ${name} was not ${ingress.op === 'create' ? 'created' : 'changed'}`
+    : refused
+    ? `RGW refuses ${served}`
     : `The hosting.dnsNames of ${n} was not changed`;
   return { steps: storeFirst ? [st, ingress] : [ingress, st], stopped: { title, lines } };
 }
 
 /**
- * The previews of Expose from the store page: the Ingress; with
- * virtual-host style, first the store's accepted host names (unless they
- * are listed already, as the create-store form does for a new store).
- * `ingresses`: the store's namespace, for the hosts RGW refuses afterwards.
+ * The previews of Expose from the store page: the Ingress; first the
+ * store's accepted host names with virtual-host style (unless they are
+ * listed already, as the create-store form does for a new store), or when
+ * the list is set without the host (hostStep), so RGW never refuses the new
+ * Exposure. `ingresses`: the store's namespace, for the hosts RGW refuses
+ * afterwards.
  */
 export function exposePlan(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const ingress: ExposureStep & IngressStep = { target: 'ingress', op: 'create', after: exposureIngress(store, choice), consequences: exposeConsequences(store, choice) };
-  return planInOrder(store, ingress, choice.virtualHost ? storeStep(store, null, choice.host, ingresses, { before: null, after: ingress.after }) : null, true);
+  const touched = { before: null, after: ingress.after };
+  const st = choice.virtualHost ? storeStep(store, null, choice.host, ingresses, touched) : hostStep(store, choice.host, ingresses, touched);
+  return planInOrder(store, ingress, st, true);
 }
 
 /**
  * The previews of Change: the Ingress (exposureUpdate) and, when
  * virtual-host style turns on or off or its host changes, the store's
- * accepted host names. No step when the Ingress does not change: a host
- * that a set list lacks is listed by "Add" on the store page (addHostStep).
+ * accepted host names; with the option off, a new host joins a set list
+ * that lacks it, store first (hostStep). No step when the Ingress does not
+ * change, nor for a host that stays: a host that a set list lacks already
+ * is listed by "Add" on the store page (addHostStep).
  */
 export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingresses: Obj[] | null): ExposurePlan {
   const after = exposureUpdate(x, choice);
@@ -1261,7 +1320,10 @@ export function changePlan(store: Obj, x: Exposure, choice: ExposureChoice, ingr
   const st =
     listedBefore && listedAfter && !dnsNamesOf(store).length ? null : storeStep(store, listedBefore, listedAfter, ingresses, { before: x.ingress, after });
   const ingress: ExposureStep & IngressStep = { target: 'ingress', op: 'update', before: x.ingress, after, consequences: changeConsequences(x, choice) };
-  return planInOrder(store, ingress, st, !!listedAfter && !listedBefore);
+  // The option off before and after: a new host joins a set list that lacks it, before the Ingress moves to it; the old host stays listed.
+  const moved = !listedBefore && !listedAfter && !!choice.host && choice.host !== x.host;
+  const listing = moved ? hostStep(store, choice.host, ingresses, { before: x.ingress, after }) : null;
+  return planInOrder(store, ingress, st ?? listing, (!!listedAfter && !listedBefore) || !!listing);
 }
 
 /** The previews of Remove: the Ingress; with virtual-host style, then the store's accepted host names lose its host. */

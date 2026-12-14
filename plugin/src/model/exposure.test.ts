@@ -1536,3 +1536,90 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
     expect(addHostStep(STORE, handMade, ingresses)).toBeNull();
   });
 });
+
+describe("Expose and a host change on a store whose hosting.dnsNames is set without the host", () => {
+  const HOST = 's3-test-store.192.0.2.10.nip.io';
+  /* test-store after a Remove left its list set: the in-cluster names and a host of the user's (lab round, s3a). */
+  const LEFT: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: [...VHOST_NAMES.slice(1), 's3-alt.example.org'] } } };
+  const order = (p: { steps: { target: string; op: string }[] }) => p.steps.map(s => `${s.target} ${s.op}`);
+  const names = (o?: Obj) => o?.spec?.hosting?.dnsNames;
+  const expose = (store: Obj) => exposePlan(store, exposureView(NEW_EXPOSURE, onK4all()).choice, []);
+
+  it('Expose: the store lists the host first, then the Ingress is created, so RGW never refuses it', () => {
+    const p = expose(LEFT);
+    expect(order(p)).toEqual(['store update', 'ingress create']);
+    expect(p.steps[0].before).toBe(LEFT);
+    expect(names(p.steps[0].after)).toEqual([...LEFT.spec.hosting.dnsNames, HOST]);
+  });
+
+  it("Expose: the store's preview says the host joins the list and the gateways restart; neither preview speaks of a wildcard rule", () => {
+    const [st, ing] = expose(LEFT).steps.map(s => s.consequences.join('\n'));
+    expect(st).toMatch(/does not list s3-test-store\.192\.0\.2\.10\.nip\.io, which the Ingress s3-test-store serves/);
+    expect(st).toMatch(/restarts the gateways of test-store/);
+    expect(st).toMatch(/The Ingress's preview follows: the Ingress s3-test-store for s3-test-store\.192\.0\.2\.10\.nip\.io/);
+    expect(ing).toMatch(/Since the previous preview the hosting\.dnsNames of test-store lists s3-test-store\.192\.0\.2\.10\.nip\.io, so RGW accepts requests for it/);
+    expect(`${st}\n${ing}`).not.toMatch(/\*\.s3|<bucket>\.s3/);
+  });
+
+  it('Expose: when the Ingress preview is not applied, the store lists the host and Expose again needs only the Ingress', () => {
+    const s = expose(LEFT).stopped;
+    expect(s?.title).toBe('The Ingress s3-test-store was not created');
+    expect(s?.lines.join('\n')).toMatch(/Expose test-store again to finish: s3-test-store\.192\.0\.2\.10\.nip\.io is listed already/);
+    const listed: Obj = { ...LEFT, spec: { ...LEFT.spec, hosting: { dnsNames: [...LEFT.spec.hosting.dnsNames, HOST] } } };
+    expect(order(expose(listed))).toEqual(['ingress create']);
+  });
+
+  describe('Change, with virtual-host style off', () => {
+    const [cairn] = storeExposures(STORE, [CAIRN_INGRESS]);
+    /* LEFT once Expose listed Cairn's host. */
+    const LISTED: Obj = { ...LEFT, spec: { ...LEFT.spec, hosting: { dnsNames: [...LEFT.spec.hosting.dnsNames, HOST] } } };
+    const change = (store: Obj, f: Partial<ExposureForm>) =>
+      changePlan(store, cairn, exposureView({ ...changeForm(cairn), ...f }, onK4all({ changing: CAIRN_INGRESS })).choice, [CAIRN_INGRESS]);
+
+    it('a host change lists the new host first, keeps the old one, then moves the Ingress', () => {
+      const p = change(LISTED, { host: 's3.example.net' });
+      expect(order(p)).toEqual(['store update', 'ingress update']);
+      expect(names(p.steps[0].after)).toEqual([...LISTED.spec.hosting.dnsNames, 's3.example.net']);
+      expect(p.steps[1].after?.spec.rules.map((r: any) => r.host)).toEqual(['s3.example.net']);
+      expect(p.stopped?.title).toBe('The Ingress s3-test-store was not changed');
+      expect(p.stopped?.lines.join('\n')).toMatch(/test-store keeps answering on s3-test-store\.192\.0\.2\.10\.nip\.io/);
+    });
+
+    it('a host change away from a host RGW refuses already: when the Ingress preview is not applied, Cairn says to Change again, not to Add', () => {
+      const s = change(LEFT, { host: 's3.example.net' }).stopped;
+      expect(s?.title).toBe('The Ingress s3-test-store was not changed');
+      const lines = s?.lines.join('\n') ?? '';
+      expect(lines).toMatch(/RGW still refuses s3-test-store\.192\.0\.2\.10\.nip\.io, which the Ingress s3-test-store serves/);
+      expect(lines).toMatch(/Change the Exposure s3-test-store again to finish: s3\.example\.net is listed already/);
+      expect(lines).not.toMatch(/Add s3-test-store|offers Add/);
+    });
+
+    it("changes no list when the host stays: a host the list lacks already is the band's Add", () => {
+      expect(order(change(LEFT, { className: 'nginx' }))).toEqual(['ingress update']);
+    });
+
+    it('leaves a list that is not set alone, and needs no step for a host listed already', () => {
+      expect(order(change(STORE, { host: 's3.example.net' }))).toEqual(['ingress update']);
+      const both: Obj = { ...LISTED, spec: { ...LISTED.spec, hosting: { dnsNames: [...LISTED.spec.hosting.dnsNames, 's3.example.net'] } } };
+      expect(order(change(both, { host: 's3.example.net' }))).toEqual(['ingress update']);
+    });
+  });
+
+  it('adds only the host, as Add does: a set list without the in-cluster names does not gain them', () => {
+    const own: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.org'] } } };
+    const [st] = expose(own).steps;
+    expect(names(st.after)).toEqual(['s3.example.org', HOST]);
+    expect(st.consequences.join('\n')).not.toMatch(/in-cluster names/);
+  });
+
+  it("needs no store step when RGW accepts the host: no list, the host listed, or the advertised endpoint's name", () => {
+    expect(order(expose(STORE))).toEqual(['ingress create']);
+    const advertised: Obj = { ...LEFT, spec: { ...LEFT.spec, hosting: { ...LEFT.spec.hosting, advertiseEndpoint: { dnsName: HOST, port: 80 } } } };
+    expect(order(expose(advertised))).toEqual(['ingress create']);
+  });
+
+  it('is never needed from the create-store form: a new store has no list unless virtual-host style put the host in it', () => {
+    expect(objectStoreCR({ ...DEFAULT_STORE_FORM, name: 'test-store' }).spec.hosting).toBeUndefined();
+    expect(order(expose(CREATED_STORE))).toEqual(['ingress create']);
+  });
+});

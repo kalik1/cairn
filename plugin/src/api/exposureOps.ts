@@ -7,7 +7,8 @@
  * shows a new Exposure without a refresh. The create-store form chains the
  * store's preview and the Exposure's (createStoreWithExposure).
  * Virtual-host style also changes the store's accepted host names
- * (hosting.dnsNames): Expose, Change and Remove then run the model's two
+ * (hosting.dnsNames), and so do Expose and a host change when the list is
+ * set without the host: Expose, Change and Remove then run the model's two
  * previews in a row (exposePlan, changePlan, removePlan), on the store as
  * the API server has it now; a plan with a store step is refused there when
  * the role may not change the store. "Add" lists the hosts of an Exposure
@@ -208,12 +209,14 @@ async function runPlan(
 }
 
 /**
- * Previews and creates the store's Exposure; with virtual-host style, the
- * store's accepted host names first. Resolves true once anything was
- * applied. `ingresses`: the store's namespace, for the hosts RGW refuses.
+ * Previews and creates the store's Exposure; with virtual-host style, or
+ * when the store's accepted host names are set without the host, those
+ * names first. The store is read again for them. Resolves true once
+ * anything was applied. `ingresses`: the store's namespace, for the hosts
+ * RGW refuses.
  */
 export async function exposeStore(store: Obj, choice: ExposureChoice, ingresses: Obj[] | null = null, o: StoreChanged = {}): Promise<boolean> {
-  const s = await storeNow(store, !!choice.virtualHost);
+  const s = await storeNow(store, true);
   const done = await runPlan(s, exposePlan(s, choice, ingresses), step => ({
     title: `Expose ${s.metadata.name}`,
     op: 'create',
@@ -228,8 +231,9 @@ export async function exposeStore(store: Obj, choice: ExposureChoice, ingresses:
 
 /**
  * Previews and patches an Exposure (Cairn's or made by hand), and the
- * store's accepted host names when virtual-host style turns on or off or
- * its host changes, in the model's order. Resolves true once anything was
+ * store's accepted host names when virtual-host style turns on or off, or
+ * the host changes (with the option off, only when a set list lacks the new
+ * host), in the model's order. Resolves true once anything was
  * applied, false when the first preview is cancelled, 'unchanged' (no
  * preview) when the choice changes nothing.
  */
@@ -240,7 +244,7 @@ export async function changeExposure(
   ingresses: Obj[] | null = null,
   o: StoreChanged = {}
 ): Promise<boolean | 'unchanged'> {
-  const s = await storeNow(store, x.virtualHost || !!choice.virtualHost);
+  const s = await storeNow(store, x.virtualHost || !!choice.virtualHost || (!!choice.host && choice.host !== x.host));
   const before = asIngress(x.ingress);
   const className = choice.className || x.className;
   return runPlan(s, changePlan(s, { ...x, ingress: before }, choice, ingresses), step => ({
