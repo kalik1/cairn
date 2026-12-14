@@ -77,3 +77,16 @@ describe('Virtual-host style on an Exposure', () => {
     expect(verbs('cairn-viewer', 'ceph.rook.io', 'cephobjectstores')).not.toContain('patch');
   });
 });
+
+describe("k4all's ingress domain and class (the ClusterConfig status)", () => {
+  it("cairn-viewer reads k4all's ClusterConfigs: a rule that grants nothing where k4all is absent", () => {
+    expect(verbs('cairn-viewer', 'k4all.magesgate.com', 'clusterconfigs')).toEqual(['get', 'list', 'watch']);
+  });
+
+  it('no role writes them, nor reads any other k4all resource', () => {
+    for (const role of ['cairn-viewer', 'cairn-editor', 'cairn-editor-rules', 'cairn-admin'])
+      expect(verbs(role, 'k4all.magesgate.com', 'clusterconfigs').filter(v => !['get', 'list', 'watch'].includes(v))).toEqual([]);
+    const k4allRules = rbac.flatMap(o => o.rules ?? []).filter(r => r.apiGroups.includes('k4all.magesgate.com'));
+    expect(k4allRules.map(r => r.resources)).toEqual([['clusterconfigs']]);
+  });
+});
