@@ -1086,12 +1086,17 @@ function withDnsNames(store: Obj, names: string[]): Obj {
   return after;
 }
 
+/** Whether the store runs one gateway (spec.gateway.instances 1, or unset, which the store page reads as 1): a restart then stops it before the new one is ready. */
+const oneGateway = (store: Obj): boolean => Number(store.spec?.gateway?.instances ?? 1) <= 1;
+
 const sameObject = (a: Obj, b: Obj) => a.metadata.namespace === b.metadata.namespace && a.metadata.name === b.metadata.name;
 
 /**
  * What a change of the store's accepted host names means, one line each,
  * for its preview: the gateways restart (Rook passes the names to RGW as an
- * argument), which hosts RGW accepts afterwards, and the hosts of the
+ * argument; with one gateway the store does not answer meanwhile, since
+ * Rook's Deployment stops the old pod first), which hosts RGW accepts
+ * afterwards, and the hosts of the
  * store's Exposures it refuses. `before` null: a store being created, which
  * has no gateway to restart yet. `ingresses`: the store's namespace, to
  * find the Exposures; null when unknown.
@@ -1104,7 +1109,12 @@ export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: 
   const added = namesRookAdds(after).filter(x => !names.includes(x));
   const refused = storeExposures(after, ingresses ?? []).flatMap(x => refusedHosts(after, x).map(h => `${h} (Ingress ${x.ingress.metadata.name})`));
   return [
-    before && `Every change to hosting.dnsNames restarts the gateways of ${n}: Rook passes the names to RGW as an argument. Requests in flight while a gateway restarts fail.`,
+    before &&
+      `Every change to hosting.dnsNames restarts the gateways of ${n}: Rook passes the names to RGW as an argument. ${
+        oneGateway(after)
+          ? `With one gateway, ${n} does not answer until the new gateway is ready: Rook stops the old one before it starts the new one.`
+          : 'Requests in flight while a gateway restarts fail.'
+      }`,
     names.length
       ? `${before ? 'Afterwards RGW' : 'RGW'} accepts only these hosts and refuses requests for any other: ${words(names)}${added.length ? ` (and ${words(added)}, which Rook adds itself)` : ''}.`
       : `Afterwards no name is listed: RGW accepts requests for any host again.`,

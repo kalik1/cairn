@@ -1623,3 +1623,33 @@ describe("Expose and a host change on a store whose hosting.dnsNames is set with
     expect(order(expose(CREATED_STORE))).toEqual(['ingress create']);
   });
 });
+
+describe('the restart of the gateways on a change of hosting.dnsNames', () => {
+  const LISTED: Obj = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: ['s3.example.net'] } } };
+  const gateways = (instances?: number): Obj => {
+    const gateway = { ...STORE.spec.gateway, instances };
+    if (instances === undefined) delete gateway.instances;
+    return { ...STORE, spec: { ...STORE.spec, gateway } };
+  };
+  const restart = (store: Obj) =>
+    dnsNamesConsequences(store, { ...store, spec: { ...store.spec, hosting: LISTED.spec.hosting } }, [])
+      .filter(l => /restart/.test(l))
+      .join('\n');
+
+  it('says a store with one gateway does not answer until the new one is ready: Rook stops the old one first', () => {
+    for (const store of [gateways(1), gateways(undefined)]) {
+      expect(restart(store)).toMatch(/With one gateway, test-store does not answer until the new gateway is ready/);
+      expect(restart(store)).not.toMatch(/in flight/);
+    }
+  });
+
+  it('says only requests in flight fail with two gateways or more, which restart one after the other', () => {
+    expect(restart(gateways(2))).toMatch(/Requests in flight while a gateway restarts fail/);
+    expect(restart(gateways(2))).not.toMatch(/does not answer/);
+  });
+
+  it("says it in Add's preview too", () => {
+    const [handMade] = storeExposures(STORE, [HAND_MADE_INGRESS]);
+    expect(addHostStep(LISTED, handMade, [HAND_MADE_INGRESS])?.consequences.join('\n')).toMatch(/With one gateway, test-store does not answer/);
+  });
+});
