@@ -1,0 +1,18 @@
+version: 0.2.0
+name: cairn-headlamp-plugin
+displayName: "Cairn"
+createdAt: "2026-12-14T18:28:54Z"
+description: "A Ceph storage console for Rook: health, hosts and OSDs, pools, RBD, CephFS, object storage, StorageClasses and cephx security."
+license: GPL-3.0-only
+homeURL: https://github.com/kalik1/cairn
+keywords: [ceph, rook, storage, rbd, cephfs, kubernetes]
+links:
+  - name: Source
+    url: https://github.com/kalik1/cairn
+  - name: Image (initContainer)
+    url: https://github.com/kalik1/cairn/pkgs/container/cairn-headlamp-plugin
+annotations:
+  headlamp/plugin/archive-url: "https://github.com/kalik1/cairn/releases/download/v0.2.0/cairn-headlamp-plugin-0.2.0.tar.gz"
+  headlamp/plugin/archive-checksum: "SHA256:7d5f0e1b8a7364fb67a7c244f1c76c642fe96b29ba743ae44acfb98cc15c929e"
+  headlamp/plugin/version-compat: ">=0.46"
+  headlamp/plugin/distro-compat: "in-cluster,web"
