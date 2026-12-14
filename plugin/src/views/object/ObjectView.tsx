@@ -222,6 +222,8 @@ export function ClaimsPanel({ claims, store, onOpen, activeKey }: { claims: Clai
   const kube = useKube();
   const nav = useNav();
   const hasClass = kube.storageClasses.items.some(isBucketClass);
+  // The claim's namespace is typed in the form: ask cluster-wide, as cairn-editor grants it.
+  const canCreate = useCan({ verb: 'create', group: 'objectbucket.io', resource: 'objectbucketclaims' });
   const cols: Column<Claim>[] = [
     { id: 'name', header: 'Claim', cell: c => <Mono>{`${c.namespace}/${c.name}`}</Mono>, sort: c => `${c.namespace}/${c.name}` },
     { id: 'phase', header: 'State', cell: c => <PhaseLabel phase={c.phase} missing="Pending" />, sort: c => c.phase },
@@ -245,7 +247,7 @@ export function ClaimsPanel({ claims, store, onOpen, activeKey }: { claims: Clai
       icon="mdi:bucket-outline"
       dense
       actions={
-        <Action icon="mdi:plus" onClick={() => openCreateClaim(store)} reason={hasClass ? null : 'Create a bucket StorageClass first'}>
+        <Action icon="mdi:plus" onClick={() => openCreateClaim(store)} reason={!hasClass ? 'Create a bucket StorageClass first' : canCreate ? null : 'Your role does not allow creating bucket claims'}>
           Create claim
         </Action>
       }
