@@ -170,16 +170,17 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
   const [tried, setTried] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const view = exposureView(form, ctx);
-  // Virtual-host style changes the store's accepted host names: that takes patch on the store.
+  // Virtual-host style changes the store's accepted host names, and so does a host a set list lacks: that takes patch on the store.
   const canPatchStore = useCan(storePatchAttrs(ns));
-  const storeDenied = canPatchStore ? null : storePatchDenied(ns, "virtual-host style changes the store's accepted host names");
+  const virtualHostReason = canPatchStore ? null : storePatchDenied(ns, "virtual-host style changes the store's accepted host names");
+  const storeDenied = canPatchStore ? null : storePatchDenied(ns, "this also changes the store's accepted host names");
   // For the hosts RGW refuses afterwards, named in the store's preview.
   const ingresses = readItems(kube.ingresses);
   const submit = async () => {
     setTried(true);
     setError(null);
     if (Object.keys(view.problems).length) return;
-    // A host change with virtual-host style on may change the store too: the ops decide on the store as read again, and refuse with storeDenied.
+    // The plan may change the store too (virtual-host style, or a host its set list lacks): the ops decide on the store as read again, and refuse with storeDenied.
     const o = { onStoreChanged: kube.refresh, storeDenied };
     if (!exposure) {
       if (await exposeStore(store, view.choice, ingresses, o)) close();
@@ -202,7 +203,7 @@ function ExposeDialog({ close, store, exposure, host }: { close: () => void; sto
       onSubmit={submit}
       error={error}
     >
-      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} virtualHostReason={storeDenied} />
+      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} virtualHostReason={virtualHostReason} />
     </FormDialog>
   );
 }

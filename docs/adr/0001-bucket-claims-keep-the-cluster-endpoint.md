@@ -27,8 +27,11 @@ ingress hosts only go to `hosting.dnsNames`.
 
 - A user who sees only their own namespace gets the Exposed endpoint from an
   administrator, not from Kubernetes.
-- `hosting.dnsNames` is touched for virtual-host style buckets, and by "Add".
+- `hosting.dnsNames` is touched for virtual-host style buckets, by "Add",
+  and by Expose or a host change when a set list lacks the host.
   When it is set, RGW refuses any host not listed. Virtual-host style lists
   the Exposure's host and the Service's in-cluster names. "Add" lists the
   hosts of an Exposure of any kind that a set list lacks, and nothing else:
-  it never sets a list that is not set.
+  it never sets a list that is not set. Expose and a host change (with
+  virtual-host style off) list their new host the same way, in a preview
+  before the Ingress's, so RGW never refuses the host they start serving.

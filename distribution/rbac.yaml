@@ -22,9 +22,10 @@
 #                  store's Exposure, which makes the store reachable from
 #                  outside the cluster. Ingress writes stay in that namespace:
 #                  a cluster-wide write would let any editor expose any Service.
-#                  Virtual-host style buckets on an Exposure also patch the
-#                  store's accepted host names (hosting.dnsNames): that takes
-#                  cairn-editor, which cairn-admin is bound with.
+#                  An Exposure also patches the store's accepted host names
+#                  (hosting.dnsNames) for virtual-host style buckets, or when
+#                  they are set and lack its host: that takes cairn-editor,
+#                  which cairn-admin is bound with.
 #
 # Bind cairn-viewer and cairn-editor with a ClusterRoleBinding; bind
 # cairn-admin with a RoleBinding in the namespace of the CephCluster and of
