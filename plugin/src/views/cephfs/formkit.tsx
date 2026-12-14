@@ -214,21 +214,25 @@ export function Check({
   checked,
   onChange,
   name,
+  disabled,
 }: {
   label: React.ReactNode;
+  /** Under the label; with `disabled`, say why. */
   help?: React.ReactNode;
   checked: boolean;
   onChange: (v: boolean) => void;
   name?: string;
+  disabled?: boolean;
 }) {
   const t = useTokens();
   return (
     <FormControlLabel
       sx={{ alignItems: 'flex-start', m: 0, gap: 0.5 }}
+      disabled={disabled}
       control={<Checkbox size="small" checked={checked} onChange={e => onChange(e.target.checked)} inputProps={{ name } as any} sx={{ mt: -0.75, ml: -1 }} />}
       label={
         <Box>
-          <Typography sx={{ fontSize: 14 }}>{label}</Typography>
+          <Typography sx={{ fontSize: 14, color: disabled ? t.muted : undefined }}>{label}</Typography>
           {help && <Typography sx={{ fontSize: 12.5, color: t.muted, lineHeight: 1.45 }}>{help}</Typography>}
         </Box>
       }

@@ -100,6 +100,21 @@ export class VirtualMachine extends KubeObject<J> {
   static isNamespaced = true;
 }
 
+/** An object store's Exposure is an Ingress (networking.k8s.io/v1 only: no probe of older versions). */
+export class Ingress extends KubeObject<J> {
+  static kind = 'Ingress';
+  static apiName = 'ingresses';
+  static apiVersion = 'networking.k8s.io/v1';
+  static isNamespaced = true;
+}
+
+export class IngressClass extends KubeObject<J> {
+  static kind = 'IngressClass';
+  static apiName = 'ingressclasses';
+  static apiVersion = 'networking.k8s.io/v1';
+  static isNamespaced = false;
+}
+
 /** API group/version and plural of each kind Cairn writes, for paths and permissions. */
 export const KINDS = {
   CephCluster: { apiVersion: 'ceph.rook.io/v1', plural: 'cephclusters' },

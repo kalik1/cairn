@@ -8,8 +8,7 @@
  * the resourceVersion.
  */
 
-import { cleanForDiff } from '../model/diff';
-import { jsonPatch } from '../model/patch';
+import { updatePatch } from '../model/patch';
 import { Obj } from '../model/types';
 import { DRY_RUN, kdelete, kjsonpatch, kpost, kput, objPath } from './client';
 
@@ -24,6 +23,7 @@ export function pluralOf(o: Obj): string {
     cephfilesystemsubvolumegroup: 'cephfilesystemsubvolumegroups',
     cephblockpoolradosnamespace: 'cephblockpoolradosnamespaces',
     objectbucketclaim: 'objectbucketclaims',
+    ingress: 'ingresses',
   };
   return special[k] ?? `${k}s`;
 }
@@ -38,7 +38,7 @@ export async function applyChange(op: ChangeOp, obj: Obj, dryRun = false, before
   if (op === 'create') return kpost(pathOf(obj, true), obj, q);
   if (op === 'update') {
     if (!before) return kput(pathOf(obj), obj, q);
-    const ops = jsonPatch(cleanForDiff(before), cleanForDiff(obj));
+    const ops = updatePatch(before, obj);
     if (!ops.length) return obj;
     try {
       return await kjsonpatch(pathOf(obj), ops, q);

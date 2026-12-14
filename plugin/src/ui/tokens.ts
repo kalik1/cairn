@@ -97,6 +97,16 @@ export function cairnTokens(theme: Theme): CairnTokens {
   };
 }
 
+/** An outlined button on the basalt band: light text in both themes, readable when disabled (the Ladder's steps, the store band's actions). */
+export function bandButton(t: CairnTokens) {
+  return {
+    color: t.basaltText,
+    borderColor: `${t.basaltText}59`,
+    '&:hover': { borderColor: t.basaltText, background: 'rgba(255,255,255,0.06)' },
+    '&.Mui-disabled': { color: `${t.basaltText}66`, borderColor: `${t.basaltText}26` },
+  };
+}
+
 /** Numbers line up in tables and meters. */
 export const tabular = { fontVariantNumeric: 'tabular-nums' } as const;
 

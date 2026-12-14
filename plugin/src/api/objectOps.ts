@@ -10,7 +10,7 @@
  * the activity or kept anywhere else.
  */
 
-import { classStore, decodeCredentials, rgwArgs } from '../model/object';
+import { classStore, decodeCredentials, rgwArgs, rgwServiceName } from '../model/object';
 import { Obj } from '../model/types';
 import { previewChange } from '../ui/ChangeDialog';
 import { CephQuery } from './bridge';
@@ -30,13 +30,15 @@ export const userInfoQueries = (store: Obj, uids: string[]): CephQuery[] => uids
 
 export const USER_INFO_LIMIT = 100;
 
-const after = (refresh?: () => void, onDone?: () => void) => () => {
+/** After an apply: fresh object queries, then `onDone` with the API server's answer (the object created or changed). */
+const after = (refresh?: () => void, onDone?: (result: unknown) => void) => (result: unknown) => {
   invalidateCephQueries(OBJECT_KEY);
   refresh?.();
-  onDone?.();
+  onDone?.(result);
 };
 
-export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void } = {}): Promise<boolean> {
+/** `onDone` gets the created store as the API server answers it, with its uid. `consequences`: more lines for the preview. */
+export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: (created: unknown) => void; consequences?: string[] } = {}): Promise<boolean> {
   const gw = cr.spec?.gateway ?? {};
   const n = cr.metadata.name;
   return previewChange({
@@ -49,16 +51,18 @@ export function createStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
       `Rook creates a realm, zone group and zone named ${n}, and the pools ${n}.rgw.* (metadata, index, log…) with ${n}.rgw.buckets.data for objects.`,
       `It starts ${gw.instances ?? 1} S3 gateway pod${(gw.instances ?? 1) === 1 ? '' : 's'} on port ${gw.port ?? 80}${
         gw.resources?.requests?.memory ? `, ${(gw.instances ?? 1) === 1 ? 'asking' : 'each asking'} for ${gw.resources.requests.memory} of memory` : ''
-      }, behind the Service rook-ceph-rgw-${n}.`,
+      }, behind the Service ${rgwServiceName(n)}.`,
       cr.spec?.preservePoolsOnDelete
         ? 'Deleting the resource later keeps the pools and their objects.'
         : 'Deleting the resource later deletes its pools and every object in them.',
+      ...(o.consequences ?? []),
     ],
     onDone: after(o.refresh, o.onDone),
   });
 }
 
-export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void } = {}): Promise<boolean> {
+/** `exposures`: what goes with the store and what stays of its Exposures (storeDeleteConsequences in model/exposure). */
+export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => void; exposures?: string[] } = {}): Promise<boolean> {
   const n = cr.metadata.name;
   const keep = !!cr.spec?.preservePoolsOnDelete;
   return previewChange({
@@ -68,9 +72,10 @@ export function deleteStore(cr: Obj, o: { refresh?: () => void; onDone?: () => v
     danger: !keep,
     warning: keep ? undefined : 'The store pools and every object in them will be deleted. This cannot be undone.',
     consequences: [
-      `Rook stops the gateways and removes the Service rook-ceph-rgw-${n}.`,
+      `Rook stops the gateways and removes the Service ${rgwServiceName(n)}.`,
       keep ? 'preservePoolsOnDelete is set: the pools and their objects stay in Ceph.' : `Rook deletes the pools ${n}.rgw.*, and the realm, zone group and zone ${n}.`,
       'The shared pool .rgw.root stays: other stores use it.',
+      ...(o.exposures ?? []),
     ],
     typeToConfirm: n,
     action: 'Delete object store',
@@ -159,7 +164,7 @@ export function createClaim(obc: Obj, sc: Obj | undefined, o: { refresh?: () => 
     target: `obc ${obc.metadata.namespace}/${obc.metadata.name}`,
     consequences: [
       `The provisioner creates a bucket${obc.spec?.bucketName ? ` ${obc.spec.bucketName}` : ` named ${obc.metadata.name}-<random>`} and a user that owns it.`,
-      `It writes the bucket's address to the ConfigMap ${obc.metadata.name} and its keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
+      `It writes the bucket name and the store's Cluster endpoint to the ConfigMap ${obc.metadata.name} and the keys to the Secret ${obc.metadata.name}, in ${obc.metadata.namespace}.`,
       sc?.reclaimPolicy === 'Retain' ? 'The StorageClass retains buckets: deleting the claim keeps the bucket.' : 'Deleting the claim later deletes the bucket and its objects.',
     ],
     onDone: after(o.refresh, o.onDone),

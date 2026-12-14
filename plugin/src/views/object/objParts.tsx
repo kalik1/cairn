@@ -1,16 +1,19 @@
 /*
- * Object storage live data (radosgw-admin through the bridge) and the
- * "Show keys" panel: S3 credentials read from the Secret only on an
- * explicit click, after an access review, shown in this component only and
- * hidden again (on click, after two minutes, or when it unmounts).
+ * Object storage live data (radosgw-admin through the bridge), a store's
+ * Cluster endpoint and Exposed endpoints, and the "Show keys" panel: S3
+ * credentials read from the Secret only on an explicit click, after an
+ * access review, shown in this component only and hidden again (on click,
+ * after two minutes, or when it unmounts), next to the endpoints.
  */
 
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import React from 'react';
 import { out, outError, useCeph, useCephQuery } from '../../api/ceph';
+import { readItems, useKube } from '../../api/kube';
 import { OBJECT_KEY, readCredentials, storeQueries, USER_INFO_LIMIT, userInfoQueries } from '../../api/objectOps';
 import { useCanState } from '../../api/permissions';
+import { StoreEndpoints, storeEndpoints } from '../../model/exposure';
 import { Bucket, parseBucketStats, parseRgwUser, parseUidList, RgwUser } from '../../model/object';
 import { Obj } from '../../model/types';
 import { Action, IconAction, KV, Mono, Notice } from '../../ui/kit';
@@ -60,6 +63,32 @@ export function useStoreLive(store: Obj | undefined, withUsers = true): StoreLiv
   };
 }
 
+/* ------------------------------------------------------- endpoints */
+
+/**
+ * The store's Cluster endpoint and Exposed endpoints. The Ingresses of the
+ * Rook namespace are watched, so a new Exposure shows at once; while they
+ * cannot be read the Exposed endpoints are unknown (null).
+ */
+export function useStoreEndpoints(store: Obj): StoreEndpoints {
+  const readable = readItems(useKube().ingresses);
+  return React.useMemo(() => storeEndpoints(store, readable), [store, readable]);
+}
+
+/**
+ * KV rows for the endpoints, labelled with the glossary terms. The Exposed
+ * endpoint row is left out when the store has none, or while it is not
+ * known. `fromSecret` is the Cluster endpoint Rook wrote in a user's Secret,
+ * shown instead of the store's once the keys are shown.
+ */
+export function endpointRows(e: StoreEndpoints, fromSecret?: string): [string, React.ReactNode][] {
+  const cluster = fromSecret || e.cluster.join(', ');
+  return [
+    ['Cluster endpoint', cluster ? <Mono key="c">{cluster}</Mono> : 'Not reported yet'],
+    ...(e.exposed?.length ? [['Exposed endpoint', <Mono key="x">{e.exposed.join(', ')}</Mono>] as [string, React.ReactNode]] : []),
+  ];
+}
+
 /* ------------------------------------------------------------ keys */
 
 const MASK = '••••••••••••••••';
@@ -79,10 +108,12 @@ function SecretValue({ value }: { value: string | null }) {
 }
 
 /**
- * The S3 keys of a Secret, masked until "Show keys". Reading needs get on
- * that Secret; the button says so when the role lacks it.
+ * The S3 keys of a Secret, masked until "Show keys", with the store's
+ * Cluster endpoint and Exposed endpoints (never masked), so a client is
+ * configured in one go. Reading needs get on that Secret; the button says so
+ * when the role lacks it.
  */
-export function ShowKeys({ namespace, secret, what }: { namespace: string; secret: string; what: string }) {
+export function ShowKeys({ namespace, secret, what, endpoints }: { namespace: string; secret: string; what: string; endpoints: StoreEndpoints }) {
   const t = useTokens();
   const allowed = useCanState({ verb: 'get', group: '', resource: 'secrets', namespace, name: secret });
   const [creds, setCreds] = React.useState<{ accessKey: string; secretKey: string; endpoint: string } | null>(null);
@@ -142,7 +173,7 @@ export function ShowKeys({ namespace, secret, what }: { namespace: string; secre
               {creds && <IconAction icon={copied === 'k' ? 'mdi:check' : 'mdi:content-copy'} label="Copy the secret key" size={15} onClick={() => copy('k', creds.secretKey)} />}
             </Box>,
           ],
-          !!creds?.endpoint && ['Endpoint', <Mono key="e">{creds.endpoint}</Mono>],
+          ...endpointRows(endpoints, creds?.endpoint),
         ]}
       />
       <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>

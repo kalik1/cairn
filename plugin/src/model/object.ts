@@ -48,6 +48,9 @@ export interface StoreInfo {
 const podReady = (p: Obj) =>
   p.status?.phase === 'Running' && !p.metadata.deletionTimestamp && arr(p.status?.containerStatuses).every((c: any) => c.ready);
 
+/** The Service Rook puts in front of a store's gateways (ports named `http` and `https`). */
+export const rgwServiceName = (storeName: string) => `rook-ceph-rgw-${storeName}`;
+
 export function rgwPods(storeName: string, pods: Obj[]): Obj[] {
   return pods.filter(p => p.metadata.labels?.app === 'rook-ceph-rgw' && p.metadata.labels?.rook_object_store === storeName);
 }
@@ -270,6 +273,16 @@ export function storeClasses(store: Obj, storageClasses: Obj[]): Obj[] {
     const s = classStore(sc);
     return !!s && s.name === store.metadata.name && (s.namespace || store.metadata.namespace) === store.metadata.namespace;
   });
+}
+
+/**
+ * The object store, among `stores`, that a bucket StorageClass points at:
+ * by name, in the namespace the class names (`namespace` when it names
+ * none). Undefined for none of them, or a class that names no store.
+ */
+export function storeOfClass(sc: Obj | undefined, stores: Obj[], namespace: string): Obj | undefined {
+  const s = sc ? classStore(sc) : null;
+  return s ? stores.find(store => store.metadata.name === s.name && store.metadata.namespace === (s.namespace || namespace)) : undefined;
 }
 
 export interface Claim {

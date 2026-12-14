@@ -23,7 +23,7 @@ Cairn splits writes accordingly:
 | Change | How Cairn makes it |
 |---|---|
 | Pools, file systems, subvolume groups, object stores, users, buckets (OBC), CephClients, storage spec (disks, nodes), manager and monitor counts, mgr module entries, cephx key rotation, persistent health mutes, Rook-managed config | Edit the Rook custom resource (YAML diff preview, server-side dry run, Apply). Rook applies it to Ceph. |
-| StorageClasses, VolumeSnapshotClasses, VolumeSnapshots | Kubernetes objects, same preview |
+| StorageClasses, VolumeSnapshotClasses, VolumeSnapshots, Ingresses (an object store's Exposure) | Kubernetes objects, same preview |
 | OSD out/in, reweight, flags, scrub, maintenance, health mute with a TTL, crash archive, runtime config (`config set/rm`), RBD snapshots/rollback/trash, image create/resize | Ceph commands (the bridge, below): runtime operations Rook does not model |
 
 ## 2. Data access: evaluation and choice
@@ -153,7 +153,14 @@ one word, the live stamp and refresh; below it the views.
   image page with snapshots, clones and resize.
 - **File** (`/ceph/cephfs/<fs>`), **Object** (`/ceph/object/<store>/<tab>`): file
   systems with MDS ranks, subvolume groups and subvolumes; object stores with
-  users, buckets and claims.
+  users, buckets and claims. The store band shows the Cluster endpoint and the
+  store's Exposures (`model/exposure.ts`): Cairn's Ingress, which the store
+  owns, and Ingresses made by hand, with Expose, Change, Remove, TLS from a
+  cert-manager issuer, virtual-host style buckets (the store's
+  `hosting.dnsNames` too, as for a new host a set list lacks) and a warning
+  with "Add" on a host RGW refuses.
+  The Exposed endpoint is shown next to the Cluster endpoint wherever an
+  address is (ADR-0001: Cairn never advertises it).
 - **Kubernetes** (`/ceph/kubernetes/<tab>`): storage classes (and the wizard),
   volumes, CSI drivers node by node.
 - **Security** (`/ceph/security`): the cephx migration ladder, the CVE in plain
@@ -199,11 +206,11 @@ plugin/
                           queries), kube (Kubernetes lists), apply (writes with dry run),
                           activity (operation log), permissions (SSAR), client, resources,
                           per-area operations (osdOps, healthOps, poolOps, rbdOps, fsOps,
-                          objectOps, securityOps, k8sOps, configOps)
+                          objectOps, exposureOps, securityOps, k8sOps, configOps)
   src/model/              pure logic with unit tests: parse (Ceph JSON), format, history,
                           exec (channel framing), diff, health (check catalog), alerts, pg,
                           osd, clusterSpec, daemonCounts, ownership (managedFields), pools,
-                          rbd, cephfs, object, cephx, storageclass, csi, config, events,
+                          rbd, cephfs, object, exposure, cephx, storageclass, csi, config, events,
                           badge; fixtures.sample.ts = real answers, anonymized
   src/ui/                 tokens, kit, Mark, DataTable, dialogs, ChangeDialog, charts, CairnMark
   src/views/              overview, osds, daemons, pools, rbd, cephfs, object, kubernetes,

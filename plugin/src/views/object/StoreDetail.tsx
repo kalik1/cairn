@@ -1,8 +1,9 @@
 /*
- * One object store: gateways and endpoints on the band, then tabs for
- * the overview (pools, Rook resource, gateway pods), users (resources and
- * radosgw users, keys on request), buckets (radosgw-admin bucket stats) and
- * bucket claims.
+ * One object store: gateways, the Cluster endpoint and the Exposed
+ * endpoints (its Exposures, with Expose, Change and Remove) on the band,
+ * then tabs for the overview (pools, Rook resource, gateway pods), users
+ * (resources and radosgw users, keys on request), buckets (radosgw-admin
+ * bucket stats) and bucket claims.
  */
 
 import Box from '@mui/material/Box';
@@ -10,14 +11,16 @@ import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import React from 'react';
 import { useCeph } from '../../api/ceph';
-import { useKube } from '../../api/kube';
+import { readItems, useKube } from '../../api/kube';
 import { deleteStore, deleteUser } from '../../api/objectOps';
 import { rookAttrs, useCan } from '../../api/permissions';
+import { storeDeleteConsequences } from '../../model/exposure';
 import { bytes, count, pct, plural } from '../../model/format';
 import {
   Bucket,
   claimForBucket,
   Quota,
+  rgwServiceName,
   storeClaims,
   storeClasses,
   storeDeleteBlockers,
@@ -39,7 +42,8 @@ import { Conditions, PhaseLabel, PodList, podState } from '../cephfs/formkit';
 import { Go } from '../cephfs/fsParts';
 import { openCreateUser } from './objDialogs';
 import { ClaimsPanel, ClassesPanel } from './ObjectView';
-import { KeyCount, ShowKeys, StoreLive, useStoreLive } from './objParts';
+import { endpointRows, KeyCount, ShowKeys, StoreLive, useStoreEndpoints, useStoreLive } from './objParts';
+import { StoreExposures } from './StoreExposures';
 
 const TABS = ['overview', 'users', 'buckets', 'claims'] as const;
 type TabId = (typeof TABS)[number];
@@ -81,7 +85,7 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
       confirm({ infoOnly: true, title: `${name} cannot be deleted yet`, consequences: why });
       return;
     }
-    deleteStore(store, { onDone: () => nav.go('object') });
+    deleteStore(store, { onDone: () => nav.go('object'), exposures: storeDeleteConsequences(store, readItems(kube.ingresses)) });
   };
 
   return (
@@ -154,19 +158,19 @@ export function StoreDetail({ name, tab }: { name: string; tab?: string }) {
             })}
             {!info.pods.length && <Box sx={{ fontSize: 13, color: t.basaltMuted }}>No gateway pod yet: Rook starts them once the pools and the zone exist.</Box>}
           </Box>
-          <Box sx={{ fontSize: 13 }}>
-            <Box component="span" sx={{ color: t.basaltMuted }}>
-              Endpoint{' '}
+          <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, minmax(0, 1fr))' }, gap: 2, fontSize: 13 }}>
+            <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ color: t.basaltMuted, fontSize: 12.5, mb: 0.25 }}>Cluster endpoint</Box>
+              {info.endpoints.length ? (
+                <Box sx={{ fontFamily: t.font.mono, overflowWrap: 'anywhere' }}>{info.endpoints.join(', ')}</Box>
+              ) : (
+                <Box sx={{ color: t.basaltMuted }}>Not reported yet</Box>
+              )}
             </Box>
-            {info.endpoints.length ? (
-              <Box component="span" sx={{ fontFamily: t.font.mono }}>
-                {info.endpoints.join(', ')}
-              </Box>
-            ) : (
-              <Box component="span" sx={{ color: t.basaltMuted }}>
-                not reported yet
-              </Box>
-            )}
+            <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ color: t.basaltMuted, fontSize: 12.5, mb: 0.25 }}>Exposed endpoint</Box>
+              <StoreExposures store={store} deleting={deleting} />
+            </Box>
           </Box>
           <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: 2, pt: 1.5, borderTop: `1px solid ${t.basaltEdge}` }}>
             <Figure onBand value={live.buckets ? count(live.buckets.length) : '—'} label="buckets" />
@@ -248,7 +252,7 @@ function OverviewTab({ store }: { store: Obj }) {
               ['State', <PhaseLabel key="p" phase={info.phase} missing="Creating" />],
               ['Gateways', `${gw.instances ?? 1}${gw.port ? `, port ${gw.port}` : ''}${gw.securePort ? `, TLS ${gw.securePort}` : ''}`],
               ['Resources', resWords(gw.resources)],
-              ['Service', <Mono key="s">{`rook-ceph-rgw-${store.metadata.name}`}</Mono>],
+              ['Service', <Mono key="s">{rgwServiceName(store.metadata.name)}</Mono>],
               ['Zone', info.zone || 'Its own realm, zone group and zone'],
               ['On delete', store.spec?.preservePoolsOnDelete ? 'Keep the pools' : 'Delete the pools'],
               ['Created', <When key="c" at={store.metadata.creationTimestamp} />],
@@ -286,6 +290,7 @@ function UsersTab({ store, live }: { store: Obj; live: StoreLive }) {
   const [sel, setSel] = React.useState<string | null>(null);
   const canCreate = useCan(rookAttrs('create', 'cephobjectstoreusers', kube.ns));
   const canDelete = useCan(rookAttrs('delete', 'cephobjectstoreusers', kube.ns));
+  const endpoints = useStoreEndpoints(store);
   const current = rows.find(r => r.uid === sel) ?? null;
   const cols: Column<UserRow>[] = [
     { id: 'uid', header: 'User', cell: r => <Mono title={r.uid}>{r.uid}</Mono>, sort: r => r.uid, width: 300 },
@@ -378,7 +383,12 @@ function UsersTab({ store, live }: { store: Obj; live: StoreLive }) {
               ]}
             />
             {current.cr?.status?.info?.secretName ? (
-              <ShowKeys namespace={current.cr.metadata.namespace ?? kube.ns} secret={current.cr.status.info.secretName} what={`user ${current.uid}`} />
+              <ShowKeys
+                namespace={current.cr.metadata.namespace ?? kube.ns}
+                secret={current.cr.status.info.secretName}
+                what={`user ${current.uid}`}
+                endpoints={endpoints}
+              />
             ) : current.cr ? (
               <Box sx={{ fontSize: 13, color: t.muted }}>Rook has not written the key Secret yet.</Box>
             ) : (
@@ -485,6 +495,8 @@ function ClaimsTab({ store }: { store: Obj }) {
   const t = useTokens();
   const classes = storeClasses(store, kube.storageClasses.items);
   const claims = storeClaims(store, kube.bucketClaims.items, kube.storageClasses.items);
+  // A claim's Cluster endpoint is its store's: Rook writes it to the claim's ConfigMap, which Cairn does not read.
+  const endpoints = useStoreEndpoints(store);
   const [sel, setSel] = React.useState<string | null>(null);
   const current = claims.find(c => `${c.namespace}/${c.name}` === sel) ?? null;
   return (
@@ -512,10 +524,12 @@ function ClaimsTab({ store }: { store: Obj }) {
                   ['ObjectBucket', current.objectBucket ? <Mono key="o">{current.objectBucket}</Mono> : '—'],
                   ['ConfigMap', <Mono key="m">{`${current.namespace}/${current.configMapName}`}</Mono>],
                   ['Created', <When key="w" at={current.obc.metadata.creationTimestamp} />],
+                  // Once bound, "Show keys" shows them next to the keys.
+                  ...(current.phase === 'Bound' ? [] : endpointRows(endpoints)),
                 ]}
               />
               {current.phase === 'Bound' ? (
-                <ShowKeys namespace={current.namespace} secret={current.secretName} what={`claim ${current.name}`} />
+                <ShowKeys namespace={current.namespace} secret={current.secretName} what={`claim ${current.name}`} endpoints={endpoints} />
               ) : (
                 <Box sx={{ fontSize: 13, color: t.muted }}>The keys appear in the Secret {current.secretName} once the claim is bound.</Box>
               )}

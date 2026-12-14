@@ -2,7 +2,10 @@
 #
 #   cairn-viewer   sees what Kubernetes knows: Rook resources and their status
 #                  (health and capacity as Rook reports them), StorageClasses,
-#                  snapshot classes, volumes, CSI drivers, Rook pods and events.
+#                  snapshot classes, volumes, CSI drivers, Rook pods and events,
+#                  Ingresses and IngressClasses (object store Exposures),
+#                  cert-manager's ClusterIssuers, Issuers and Certificates (the
+#                  TLS choices of an Exposure and its certificate's state).
 #                  No live Ceph state, no operations.
 #   cairn-editor   + creates, edits and deletes Rook resources (pools, file
 #                  systems, object stores, users, clients…), StorageClasses,
@@ -14,7 +17,15 @@
 #                  `pods/exec`. Exec there holds the Ceph admin keyring (and,
 #                  in the operator pod, the operator's service account): give
 #                  it to storage administrators only. Also reads Secrets of
-#                  that namespace (object store user keys, shown on request).
+#                  that namespace (object store user keys, shown on request),
+#                  and creates, changes and removes its Ingresses: an object
+#                  store's Exposure, which makes the store reachable from
+#                  outside the cluster. Ingress writes stay in that namespace:
+#                  a cluster-wide write would let any editor expose any Service.
+#                  An Exposure also patches the store's accepted host names
+#                  (hosting.dnsNames) for virtual-host style buckets, or when
+#                  they are set and lack its host: that takes cairn-editor,
+#                  which cairn-admin is bound with.
 #
 # Bind cairn-viewer and cairn-editor with a ClusterRoleBinding; bind
 # cairn-admin with a RoleBinding in the namespace of the CephCluster and of
@@ -36,6 +47,12 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: ['']
     resources: [nodes, namespaces, persistentvolumes, persistentvolumeclaims, pods, events, services]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [cert-manager.io]
+    resources: [clusterissuers, issuers, certificates]
     verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [deployments, daemonsets, replicasets]
@@ -91,6 +108,10 @@ rules:
   - apiGroups: ['']
     resources: [secrets]
     verbs: [get]
+  # Object store Exposures (the Ingress s3-<store>).
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [create, update, patch, delete]
 ---
 # Example: storage administrators of the rook-ceph namespace.
 # apiVersion: rbac.authorization.k8s.io/v1

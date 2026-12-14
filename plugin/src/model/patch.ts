@@ -7,6 +7,9 @@
  * change to the same fields does.
  */
 
+import { cleanForDiff, HIDDEN_ANNOTATIONS } from './diff';
+import { Obj } from './types';
+
 export type PatchOp =
   | { op: 'test' | 'add' | 'replace'; path: string; value: unknown }
   | { op: 'remove'; path: string };
@@ -43,4 +46,24 @@ export function jsonPatch(before: unknown, after: unknown, base = ''): PatchOp[]
     { op: 'test', path: base, value: before },
     { op: 'replace', path: base, value: after },
   ];
+}
+
+/**
+ * The JSON Patch of an update: from the object as read to the object as
+ * edited, over what the change preview shows (cleanForDiff). The
+ * annotations the preview hides (kubectl's last-applied copy) go back on
+ * both sides with the values read: the patch never names them, and
+ * annotation edits are ops on single keys, so it never replaces or removes
+ * the map that holds them, and its tests match the live map.
+ */
+export function updatePatch(before: Obj, after: Obj): PatchOp[] {
+  const b = cleanForDiff(before);
+  const a = cleanForDiff(after);
+  const read = before.metadata?.annotations ?? {};
+  const hidden = Object.fromEntries(HIDDEN_ANNOTATIONS.filter(k => k in read).map(k => [k, read[k]]));
+  if (Object.keys(hidden).length) {
+    b.metadata.annotations = { ...b.metadata.annotations, ...hidden };
+    a.metadata = { ...a.metadata, annotations: { ...a.metadata?.annotations, ...hidden } };
+  }
+  return jsonPatch(b, a);
 }

@@ -1,12 +1,24 @@
 /*
- * Create an object store, a user, a bucket StorageClass and a bucket
- * claim: forms that hand the object to the change preview.
+ * Create an object store (exposed with it when asked), a user, a bucket
+ * StorageClass and a bucket claim, and expose a store: forms that hand the
+ * object to the change preview.
  */
 
 import Box from '@mui/material/Box';
 import React from 'react';
-import { useKube } from '../../api/kube';
-import { createBucketClass, createClaim, createStore, createUser } from '../../api/objectOps';
+import { changeExposure, createStoreWithExposure, exposeStore, ingressAttrs, storePatchAttrs, storePatchDenied, useExposureContext } from '../../api/exposureOps';
+import { readItems, useKube } from '../../api/kube';
+import { createBucketClass, createClaim, createUser } from '../../api/objectOps';
+import { useCan } from '../../api/permissions';
+import {
+  bucketNameNote,
+  changeForm,
+  exposeOnCreateBlocker,
+  Exposure,
+  exposureName,
+  exposureView,
+  NEW_EXPOSURE,
+} from '../../model/exposure';
 import {
   bucketClaimObj,
   bucketClassObj,
@@ -16,21 +28,26 @@ import {
   nameProblem,
   objectStoreCR,
   objectUserCR,
+  rgwServiceName,
   storeClasses,
   StoreForm,
   storeFormProblems,
+  storeOfClass,
   storeUsersOf,
   USER_CAPS,
   UserForm,
   userFormProblems,
 } from '../../model/object';
 import { Obj } from '../../model/types';
+import { Notice } from '../../ui/kit';
 import { Check, Choice, Field, FormDialog, FormSection, NumField, openForm, Row, useOsdHosts } from '../cephfs/formkit';
+import { ExposeFields } from './ExposeFields';
 
 export const openCreateStore = () => openForm(close => <CreateStoreDialog close={close} />);
 export const openCreateUser = (store?: string) => openForm(close => <CreateUserDialog close={close} store={store} />);
 export const openCreateClass = (store?: string) => openForm(close => <CreateClassDialog close={close} store={store} />);
 export const openCreateClaim = (store?: string) => openForm(close => <CreateClaimDialog close={close} store={store} />);
+export const openExpose = (store: Obj) => openForm(close => <ExposeDialog close={close} store={store} />);
 
 function CreateStoreDialog({ close }: { close: () => void }) {
   const kube = useKube();
@@ -41,10 +58,22 @@ function CreateStoreDialog({ close }: { close: () => void }) {
   const taken = new Set(kube.objectStores.items.filter(s => s.metadata.namespace === kube.ns).map(s => s.metadata.name));
   const all = storeFormProblems(f, taken, hosts);
   const problems = tried ? all : f.name ? { name: all.name } : {};
+  // The Exposure section: off by default; the same fields, defaults and checks as Expose.
+  const [expose, setExpose] = React.useState(false);
+  const [xf, setXf] = React.useState(NEW_EXPOSURE);
+  const ctx = useExposureContext({ name: f.name, namespace: f.namespace });
+  const xview = exposureView(xf, ctx);
+  const canExpose = useCan(ingressAttrs('create', f.namespace));
+  const denied = canExpose ? null : `Your role does not allow creating Ingresses in ${f.namespace}: it takes cairn-admin there`;
+  // A denial that arrives late switches the section off.
+  const exposing = expose && canExpose;
+  const blocker = exposing ? exposeOnCreateBlocker(objectStoreCR(f), readItems(kube.ingresses)) : null;
   const submit = async () => {
     setTried(true);
     if (Object.keys(all).length) return;
-    if (await createStore(objectStoreCR(f))) close();
+    if (exposing && (blocker || Object.keys(xview.problems).length)) return;
+    // Once the store exists the form closes, whatever the Exposure step does.
+    await createStoreWithExposure(objectStoreCR(f), exposing ? xview.choice : null, { onStoreCreated: close });
   };
   return (
     <FormDialog
@@ -55,7 +84,7 @@ function CreateStoreDialog({ close }: { close: () => void }) {
       wide
     >
       <Row>
-        <Field label="Name" name="store-name" value={f.name} onChange={name => set({ name })} problem={problems.name} help={f.name ? `Service rook-ceph-rgw-${f.name}, pools ${f.name}.rgw.*` : 'Lowercase, like s3'} />
+        <Field label="Name" name="store-name" value={f.name} onChange={name => set({ name })} problem={problems.name} help={f.name ? `Service ${rgwServiceName(f.name)}, pools ${f.name}.rgw.*` : 'Lowercase, like s3'} />
         <Choice
           label="Failure domain"
           value={f.failureDomain}
@@ -106,6 +135,75 @@ function CreateStoreDialog({ close }: { close: () => void }) {
         checked={f.preservePools}
         onChange={preservePools => set({ preservePools })}
       />
+      <FormSection>Exposure</FormSection>
+      <Check
+        label="Expose the store outside the cluster"
+        name="store-expose"
+        checked={exposing}
+        onChange={setExpose}
+        disabled={!!denied}
+        help={
+          denied ??
+          `The ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(
+            f.name || '<name>'
+          )} that the store owns. Its change preview follows the store's. Off: the store answers only inside the cluster, on its Cluster endpoint.`
+        }
+      />
+      {blocker && <Notice tone="err">{blocker}</Notice>}
+      {exposing && <ExposeFields form={xf} view={xview} onChange={setXf} showProblems={tried} />}
+    </FormDialog>
+  );
+}
+
+/** Change an Exposure (Cairn's or made by hand); `host` replaces its host ("Update host"). */
+export const openChangeExposure = (store: Obj, x: Exposure, host?: string) =>
+  openForm(close => <ExposeDialog close={close} store={store} exposure={x} host={host} />);
+
+/** Expose a store, or, with `exposure`, change that Exposure. */
+function ExposeDialog({ close, store, exposure, host }: { close: () => void; store: Obj; exposure?: Exposure; host?: string }) {
+  const n = store.metadata.name;
+  const ns = store.metadata.namespace ?? '';
+  const kube = useKube();
+  const base = useExposureContext({ name: n, namespace: ns });
+  const ctx = React.useMemo(() => (exposure ? { ...base, changing: exposure.ingress } : base), [base, exposure]);
+  const [form, setForm] = React.useState(() => (exposure ? changeForm(exposure, host) : NEW_EXPOSURE));
+  const [tried, setTried] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const view = exposureView(form, ctx);
+  // Virtual-host style changes the store's accepted host names, and so does a host a set list lacks: that takes patch on the store.
+  const canPatchStore = useCan(storePatchAttrs(ns));
+  const virtualHostReason = canPatchStore ? null : storePatchDenied(ns, "virtual-host style changes the store's accepted host names");
+  const storeDenied = canPatchStore ? null : storePatchDenied(ns, "this also changes the store's accepted host names");
+  // For the hosts RGW refuses afterwards, named in the store's preview.
+  const ingresses = readItems(kube.ingresses);
+  const submit = async () => {
+    setTried(true);
+    setError(null);
+    if (Object.keys(view.problems).length) return;
+    // The plan may change the store too (virtual-host style, or a host its set list lacks): the ops decide on the store as read again, and refuse with storeDenied.
+    const o = { onStoreChanged: kube.refresh, storeDenied };
+    if (!exposure) {
+      if (await exposeStore(store, view.choice, ingresses, o)) close();
+      return;
+    }
+    const done = await changeExposure(store, exposure, view.choice, ingresses, o);
+    if (done === 'unchanged') setError('Nothing to change: edit the class, the host, the TLS certificate, virtual-host style or the annotations first.');
+    else if (done) close();
+  };
+  const ing = exposure?.ingress.metadata.name;
+  return (
+    <FormDialog
+      title={exposure ? `Change the Exposure ${ing}` : `Expose ${n}`}
+      intro={
+        exposure
+          ? `The Ingress ${ing}${exposure.kind === 'cairn' ? `, which ${n} owns,` : ', made by hand,'} routes ${exposure.host || 'any host'} to the gateways of ${n}. Change edits its class, host, TLS certificate and annotations, and leaves every other field as it is.`
+          : `An Exposure makes ${n} reachable from outside the cluster: the ingress controller serves a host and routes it to the store's gateways, through the Ingress ${exposureName(n)} that the store owns. Bucket claims and users keep the Cluster endpoint.`
+      }
+      onClose={close}
+      onSubmit={submit}
+      error={error}
+    >
+      <ExposeFields form={form} view={view} onChange={setForm} showProblems={tried} virtualHostReason={virtualHostReason} />
     </FormDialog>
   );
 }
@@ -249,6 +347,8 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
   if (f.maxObjects && !/^\d+$/.test(f.maxObjects)) p.maxObjects = 'A whole number.';
   if (f.maxSize && !/^\d+(\.\d+)?[KMGTP]i?$/.test(f.maxSize)) p.maxSize = 'Like 2G or 500M.';
   const shown = tried ? p : f.name ? { name: p.name } : {};
+  // The store of the chosen bucket StorageClass serves buckets virtual-host style with TLS: names with dots fail there.
+  const dots = bucketNameNote(storeOfClass(kube.storageClasses.items.find(s => s.metadata.name === f.storageClass), kube.objectStores.items, kube.ns), readItems(kube.ingresses) ?? []);
   const submit = async () => {
     setTried(true);
     if (Object.keys(p).length) return;
@@ -258,7 +358,7 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
   return (
     <FormDialog
       title="Create bucket claim"
-      intro="An ObjectBucketClaim asks for a bucket the way a PVC asks for a volume. The provisioner creates the bucket and a user, and writes the address and keys to a ConfigMap and a Secret named after the claim, for the app's pods."
+      intro="An ObjectBucketClaim asks for a bucket the way a PVC asks for a volume. The provisioner creates the bucket and a user, and writes the store's Cluster endpoint and the keys to a ConfigMap and a Secret named after the claim, for the app's pods."
       onClose={close}
       onSubmit={submit}
     >
@@ -268,7 +368,7 @@ function CreateClaimDialog({ close, store }: { close: () => void; store?: string
       </Row>
       <Row>
         <Choice label="StorageClass" value={f.storageClass} onChange={storageClass => set({ storageClass })} options={classes.map(c => ({ value: c, label: c }))} problem={shown.storageClass} />
-        <Field label="Bucket name" name="obc-bucket" value={f.bucketName} onChange={bucketName => set({ bucketName })} problem={shown.bucketName} help="Empty: the name plus a random suffix" mono />
+        <Field label="Bucket name" name="obc-bucket" value={f.bucketName} onChange={bucketName => set({ bucketName })} problem={shown.bucketName} help={dots ? `Empty: the name plus a random suffix. ${dots}` : 'Empty: the name plus a random suffix'} mono />
       </Row>
       <Row>
         <Field label="Maximum objects" name="obc-maxobjects" value={f.maxObjects} onChange={maxObjects => set({ maxObjects })} problem={shown.maxObjects} help="Empty: no limit" inputMode="numeric" />

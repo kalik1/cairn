@@ -51,14 +51,15 @@ export interface ChangeOptions {
   onDone?: (result: unknown) => void;
 }
 
-/** Who turns the Kubernetes object into storage, in words. */
-export function actorNote(o: { apiVersion?: string; kind?: string } | null | undefined): string {
+/** Who turns the Kubernetes object into storage, in words; `op` the change made to it. */
+export function actorNote(o: { apiVersion?: string; kind?: string } | null | undefined, op?: ChangeOp): string {
   const g = (o?.apiVersion ?? '').split('/')[0];
   if (g === 'ceph.rook.io') return 'Rook applies it to Ceph.';
   if (g === 'objectbucket.io') return "Rook's bucket provisioner creates or removes the bucket.";
   if (g === 'snapshot.storage.k8s.io') return 'The CSI driver takes or removes the Ceph snapshot.';
   if (g === 'storage.k8s.io') return 'The CSI driver uses it for new volumes; existing volumes keep what they were made with.';
   if (g === 'csi.ceph.io') return 'The Ceph-CSI operator applies it to the CSI drivers.';
+  if (g === 'networking.k8s.io') return op === 'delete' ? 'The ingress controller of its class stops serving it.' : 'The ingress controller of its class serves it.';
   return 'Kubernetes stores it.';
 }
 
@@ -144,7 +145,7 @@ function ChangeDialog({ o, onClose }: { o: ChangeOptions; onClose: (ok: boolean)
           </Box>
         )}
         <Box sx={{ fontSize: 13, color: t.muted }}>
-          {verb} {what} in Kubernetes. {o.note ?? actorNote(subject)}
+          {verb} {what} in Kubernetes. {o.note ?? actorNote(subject, o.op)}
         </Box>
         <Box
           component="pre"
