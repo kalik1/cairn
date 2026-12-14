@@ -273,6 +273,18 @@ plugin/
   cannot tell). Other managers leave the field editable;
   without k4all (discovery does not serve `k4all.magesgate.com`) everything
   is.
+- On k4all, Expose proposes `s3-<store>.<ingress domain>` with k4all's
+  IngressClass, both from the ClusterConfig status the operator publishes
+  (`status.ingress.domain` and `.className`, k4all ADR-0013): Cairn never
+  builds a nip.io name itself, so a domain the admin chooses needs no change
+  in Cairn. The ClusterConfig is read only on k4all and when an access
+  review allows the get. Each field the status lacks (operators up to
+  v0.7.2, or a ClusterConfig Cairn cannot read) falls back on its own: the
+  domain to the dashboard host of Headlamp's Ingress without `dashboard.`,
+  the class to `traefik`. The stale-host warning compares a host with that
+  domain, and looks only at `s3-<store>.<IPv4>.nip.io`, the form of every
+  domain k4all published before an admin could choose one: a name of the
+  admin's own is never flagged.
 - cephx: the CVE-2025-30156 migration is offered as Rook spec changes
   (key generation bumps, then `allowedCiphers: [aes256k]`) behind a typed
   confirmation, with live status for every step. Cairn never rotates keys

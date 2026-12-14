@@ -31,7 +31,7 @@ Cairn is separate from Hangar and works on any cluster with Rook.
 | Pools | Every pool with usage, protection (copies or EC k+m), PGs and autoscaler, compression, quotas, CRUSH rule, live I/O, who manages it and the StorageClasses using it; a pool page with capacity strata, I/O charts, PG states, the Kubernetes side and its CephBlockPool; create (replicated or erasure coded, with an impact panel), change settings (with data-movement warnings), delete (refused while StorageClasses, volumes, images, trash or namespaces use it, and says which) |
 | Block (RBD) | Images per pool and RADOS namespace with provisioned and written size, features, parent, snapshots, watchers and the PV, PVC, pod or VM behind each (links to Hangar's VM page); trash (restore, remove, purge expired); an image page with snapshots (create, protect, unprotect, roll back when not in use, delete), clone, flatten, create image, grow, move to trash; CSI-managed images are protected from raw snapshots and offer a Kubernetes VolumeSnapshot instead |
 | File (CephFS) | File systems with MDS ranks and standbys, clients, pools, subvolume groups and subvolumes mapped to PVs; create a file system or a subvolume group through Rook; delete refused while volumes use it; says when the CephFS CSI driver is missing |
-| Object | Object stores with gateways, the Cluster endpoint and the Exposed endpoints (on the store list, in "Show keys" and on bucket claims); users (keys hidden; shown on request from the Kubernetes Secret, then hidden again), buckets with usage and quotas, bucket claims; create a store, a user, a bucket StorageClass and a claim; expose a store outside the cluster, from its page or while creating it (an Ingress the store owns: IngressClass, host, prefilled as a nip.io name on k4all, TLS from a cert-manager issuer, virtual-host style buckets, extra annotations), change or remove an Exposure, Exposures made by hand shown too; a warning, with "Add", on a host the store's accepted host names lack; deletes say what blocks them |
+| Object | Object stores with gateways, the Cluster endpoint and the Exposed endpoints (on the store list, in "Show keys" and on bucket claims); users (keys hidden; shown on request from the Kubernetes Secret, then hidden again), buckets with usage and quotas, bucket claims; create a store, a user, a bucket StorageClass and a claim; expose a store outside the cluster, from its page or while creating it (an Ingress the store owns: IngressClass, host, prefilled on k4all under the ingress domain and with the class the k4all operator publishes, TLS from a cert-manager issuer, virtual-host style buckets, extra annotations), change or remove an Exposure, Exposures made by hand shown too; a warning, with "Add", on a host the store's accepted host names lack; deletes say what blocks them |
 | Kubernetes | StorageClasses backed by Ceph in plain words with their volumes and capacity; a wizard (disks for virtual machines: RBD block RWX; filesystem volumes: RBD RWO; shared filesystem: CephFS) with the matching snapshot class; snapshot classes; every Ceph-backed volume with its pool, image or subvolume and consumers; CSI drivers node by node (controller, node plugins, readiness, registration, images, the ceph-csi operator) |
 | Security | The CVE-2025-30156 cephx migration as five steps with live status (key types of every entity, monitor ciphers, Rook's cephx status, CSI and kernel readiness); each step as a CephCluster change behind a typed confirmation; the entities and their caps (never keys); CephClients (create with caps presets, rotate, delete) |
 | Configuration | Ceph settings by section with search, help and recent changes; set and remove with the exact command and old/new value (settings Rook manages are changed in the CephCluster spec); cluster and audit logs with filters; Kubernetes events; Cairn settings (where commands run, refresh period) and what your role allows |
@@ -55,7 +55,7 @@ Cairn is separate from Hangar and works on any cluster with Rook.
 
 | Role | Gives |
 |---|---|
-| `cairn-viewer` | What Kubernetes knows: Rook resources and their status (Rook's copy of Ceph health and capacity), StorageClasses, snapshot classes, volumes, CSI drivers, Rook pods and events, Ingresses and IngressClasses (object store Exposures), cert-manager's ClusterIssuers, Issuers and Certificates (the TLS choices of an Exposure and the state of its certificate) |
+| `cairn-viewer` | What Kubernetes knows: Rook resources and their status (Rook's copy of Ceph health and capacity), StorageClasses, snapshot classes, volumes, CSI drivers, Rook pods and events, Ingresses and IngressClasses (object store Exposures), cert-manager's ClusterIssuers, Issuers and Certificates (the TLS choices of an Exposure and the state of its certificate), k4all's ClusterConfig (on k4all, the ingress domain and class of an Exposure's default host; it grants nothing elsewhere) |
 | `cairn-editor` | + create, edit and delete Rook resources, StorageClasses, snapshot classes and VolumeSnapshots |
 | `cairn-admin` | (bind in the Rook namespace) + Ceph's live state and Ceph operations, through `pods/exec` in the Rook toolbox or operator pod; reading object store user keys on request; exposing object stores (Ingresses in that namespace) |
 
@@ -202,6 +202,17 @@ tags in step with the k4all release. From k4all v2.7.0 the operator merges
 these lists with the release's by name instead, and keeps its own tag of the
 plugins it ships. Headlamp must be `Managed` by k4all for the override to
 apply.
+
+Expose prefills the host `s3-<store>.<ingress domain>` while k4all's
+IngressClass is selected. The k4all operator publishes the ingress domain
+and class in the ClusterConfig status (`status.ingress.domain` and
+`.className`), which `cairn-viewer` may read; Cairn never builds a nip.io
+name itself (k4all ADR-0013). With an operator that does not publish them
+(up to v0.7.2), or a role that may not read the ClusterConfig, the domain is
+the dashboard's host (the `k4all.magesgate.com/dashboard-host` annotation on
+Headlamp's Ingress) without `dashboard.`, and the class `traefik`. A host
+Cairn proposed under an earlier domain, `s3-<store>.<IPv4>.nip.io`, gets a
+warning with "Update host" once it is no longer under the ingress domain.
 
 ## URLs
 
