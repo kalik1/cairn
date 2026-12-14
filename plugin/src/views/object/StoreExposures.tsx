@@ -2,8 +2,8 @@
  * The Exposed endpoint on the store band: every Exposure of the store
  * (Cairn's, made by hand, shared) with its kind, Exposed endpoints and
  * certificate (the state of cert-manager's Certificate for an issuer),
- * virtual-host style buckets, Change and Remove on those Cairn may edit, the stale nip.io host warning
- * with "Update host", the warning on hosts RGW refuses (the store's hosting.dnsNames is set
+ * virtual-host style buckets, Change and Remove on those Cairn may edit, the warning on a host under an
+ * older k4all ingress domain with "Update host", the warning on hosts RGW refuses (the store's hosting.dnsNames is set
  * and does not list them) with "Add" on every kind, and Expose while the store owns no Ingress.
  * The decisions are in src/model/exposure.ts.
  */

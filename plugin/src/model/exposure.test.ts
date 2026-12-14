@@ -35,7 +35,9 @@ import {
   CERT_FAILED,
   CERT_READY,
   CERT_WAITING,
+  CLUSTER_CONFIG,
   CLUSTER_ISSUERS,
+  clusterConfigWith,
   CREATED_STORE,
   HAND_MADE_INGRESS,
   HEADLAMP_INGRESS,
@@ -44,6 +46,7 @@ import {
   K4ALL_INGRESSES,
   NGINX_CLASSES,
   NOT_READY_ISSUER,
+  OLD_CLUSTER_CONFIG,
   OTHER_STORE_INGRESS,
   SHARED_INGRESS,
   STORE,
@@ -76,28 +79,64 @@ const offK4all = (over: Partial<ExposureContext> = {}): ExposureContext => ({
   ...over,
 });
 
-describe("k4all's ingress address and class", () => {
-  it("reads the address from the dashboard host on Headlamp's Ingress, and the class traefik", () => {
-    expect(k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES })).toEqual({ address: '192.0.2.10', className: 'traefik' });
+/* Headlamp's Ingress with another dashboard host. */
+const dashboardAt = (host: string): Obj => ({ ...HEADLAMP_INGRESS, metadata: { ...HEADLAMP_INGRESS.metadata, annotations: { 'k4all.magesgate.com/dashboard-host': host } } });
+
+describe("k4all's ingress domain and class", () => {
+  it("takes the domain and the class from the operator's ClusterConfig status when it publishes them", () => {
+    expect(k4allIngress({ k4all: true, clusterConfig: CLUSTER_CONFIG, ingresses: K4ALL_INGRESSES })).toEqual({ domain: '192.0.2.10.nip.io', className: 'traefik' });
+    // The status wins over the dashboard host, which a reconcile may not have caught up with yet.
+    const moved = clusterConfigWith({ ip: '198.51.100.20', domain: '198.51.100.20.nip.io', className: 'nginx' });
+    expect(k4allIngress({ k4all: true, clusterConfig: moved, ingresses: K4ALL_INGRESSES })).toEqual({ domain: '198.51.100.20.nip.io', className: 'nginx' });
+  });
+
+  it('takes a domain that is not nip.io as it is, such as one the admin chose', () => {
+    const chosen = clusterConfigWith({ ip: '192.0.2.10', domain: 'apps.example.com', className: 'traefik' });
+    expect(k4allIngress({ k4all: true, clusterConfig: chosen, ingresses: [] })).toEqual({ domain: 'apps.example.com', className: 'traefik' });
+  });
+
+  it("falls back, with an older operator, to the dashboard host on Headlamp's Ingress without dashboard., and the class traefik", () => {
+    const older = { domain: '192.0.2.10.nip.io', className: 'traefik' };
+    expect(k4allIngress({ k4all: true, clusterConfig: OLD_CLUSTER_CONFIG, ingresses: K4ALL_INGRESSES })).toEqual(older);
+    // No ClusterConfig read: no right to get it (403), no CRD (404), still reading.
+    expect(k4allIngress({ k4all: true, clusterConfig: null, ingresses: K4ALL_INGRESSES })).toEqual(older);
+    expect(k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES })).toEqual(older);
+  });
+
+  it('falls back to a dashboard host that is not nip.io either, as it is', () => {
+    expect(k4allIngress({ k4all: true, clusterConfig: OLD_CLUSTER_CONFIG, ingresses: [dashboardAt('dashboard.apps.example.com')] })).toEqual({
+      domain: 'apps.example.com',
+      className: 'traefik',
+    });
+  });
+
+  it('takes each field the status lacks from the fallback', () => {
+    const domainOnly = clusterConfigWith({ ip: '198.51.100.20', domain: '198.51.100.20.nip.io' });
+    expect(k4allIngress({ k4all: true, clusterConfig: domainOnly, ingresses: K4ALL_INGRESSES })).toEqual({ domain: '198.51.100.20.nip.io', className: 'traefik' });
+    const classOnly = clusterConfigWith({ className: 'nginx' });
+    expect(k4allIngress({ k4all: true, clusterConfig: classOnly, ingresses: K4ALL_INGRESSES })).toEqual({ domain: '192.0.2.10.nip.io', className: 'nginx' });
+    // A domain no host can end with is no domain.
+    const bad = clusterConfigWith({ ip: '192.0.2.10', domain: '*.apps.example.com', className: 'traefik' });
+    expect(k4allIngress({ k4all: true, clusterConfig: bad, ingresses: K4ALL_INGRESSES }).domain).toBe('192.0.2.10.nip.io');
   });
 
   it("takes the dashboard host only from Headlamp's Ingress, named headlamp, in whatever namespace k4all runs Headlamp", () => {
     const copied = { ...ARGO_INGRESS, metadata: { ...ARGO_INGRESS.metadata, annotations: { 'k4all.magesgate.com/dashboard-host': 'dashboard.198.51.100.7.nip.io' } } };
-    expect(k4allIngress({ k4all: true, ingresses: [copied] }).address).toBeNull();
-    expect(k4allIngress({ k4all: true, ingresses: [copied, HEADLAMP_INGRESS] }).address).toBe('192.0.2.10');
+    expect(k4allIngress({ k4all: true, ingresses: [copied] }).domain).toBeNull();
+    expect(k4allIngress({ k4all: true, ingresses: [copied, HEADLAMP_INGRESS] }).domain).toBe('192.0.2.10.nip.io');
     const moved = { ...HEADLAMP_INGRESS, metadata: { ...HEADLAMP_INGRESS.metadata, namespace: 'dashboards' } };
-    expect(k4allIngress({ k4all: true, ingresses: [moved] }).address).toBe('192.0.2.10');
+    expect(k4allIngress({ k4all: true, ingresses: [moved] }).domain).toBe('192.0.2.10.nip.io');
   });
 
-  it('knows neither without k4all, even when an Ingress carries the annotation', () => {
-    expect(k4allIngress({ k4all: false, ingresses: K4ALL_INGRESSES })).toEqual({ address: null, className: null });
+  it('knows neither without k4all, even when an Ingress carries the annotation or a ClusterConfig is passed', () => {
+    expect(k4allIngress({ k4all: false, ingresses: K4ALL_INGRESSES })).toEqual({ domain: null, className: null });
+    expect(k4allIngress({ k4all: false, clusterConfig: CLUSTER_CONFIG, ingresses: K4ALL_INGRESSES })).toEqual({ domain: null, className: null });
   });
 
-  it('keeps the class but has no address when the dashboard host cannot be read', () => {
-    expect(k4allIngress({ k4all: true, ingresses: [] })).toEqual({ address: null, className: 'traefik' });
-    const odd = (host: string) => ({ ...HEADLAMP_INGRESS, metadata: { ...HEADLAMP_INGRESS.metadata, annotations: { 'k4all.magesgate.com/dashboard-host': host } } });
-    expect(k4allIngress({ k4all: true, ingresses: [odd('dashboard.cp-1.example.com')] }).address).toBeNull();
-    expect(k4allIngress({ k4all: true, ingresses: [odd('dashboard.192.0.2.300.nip.io')] }).address).toBeNull();
+  it('keeps the class but has no domain when neither the status nor the dashboard host gives one', () => {
+    expect(k4allIngress({ k4all: true, clusterConfig: OLD_CLUSTER_CONFIG, ingresses: [] })).toEqual({ domain: null, className: 'traefik' });
+    for (const host of ['apps.example.com', 'dashboard.', 'dashboard.Apps.example.com', 'dashboard.apps..example.com', 'dashboard.192.0.2.10'])
+      expect(k4allIngress({ k4all: true, ingresses: [dashboardAt(host)] }).domain).toBeNull();
   });
 });
 
@@ -141,8 +180,23 @@ describe('the IngressClass of the Expose form', () => {
 });
 
 describe('the host of the Expose form', () => {
-  it("is prefilled on k4all as s3-<store>.<IP>.nip.io while k4all's class is selected", () => {
+  it("is prefilled on k4all as s3-<store>.<ingress domain> while k4all's class is selected", () => {
     expect(exposureView(NEW_EXPOSURE, onK4all()).choice.host).toBe('s3-test-store.192.0.2.10.nip.io');
+    expect(exposureView(NEW_EXPOSURE, onK4all({ k4all: k4allIngress({ k4all: true, clusterConfig: CLUSTER_CONFIG, ingresses: [] }) })).choice.host).toBe(
+      's3-test-store.192.0.2.10.nip.io'
+    );
+  });
+
+  it("takes the domain and k4all's class from the operator's status: a domain that is not nip.io, and the class it names", () => {
+    const k4all = k4allIngress({ k4all: true, clusterConfig: clusterConfigWith({ ip: '192.0.2.10', domain: 'apps.example.com', className: 'nginx' }), ingresses: K4ALL_INGRESSES });
+    // traefik is the cluster's default class, but the operator names nginx as k4all's: no host until it is chosen.
+    expect(exposureView(NEW_EXPOSURE, onK4all({ k4all })).choice.host).toBe('');
+    expect(exposureView({ ...NEW_EXPOSURE, className: 'nginx' }, onK4all({ k4all })).choice.host).toBe('s3-test-store.apps.example.com');
+  });
+
+  it('falls back to the dashboard host when it is not nip.io either', () => {
+    const k4all = k4allIngress({ k4all: true, clusterConfig: OLD_CLUSTER_CONFIG, ingresses: [dashboardAt('dashboard.apps.example.com')] });
+    expect(exposureView(NEW_EXPOSURE, onK4all({ k4all })).choice.host).toBe('s3-test-store.apps.example.com');
   });
 
   it('is empty and required without k4all, with an example', () => {
@@ -152,7 +206,7 @@ describe('the host of the Expose form', () => {
     expect(v.problems.host).toMatch(/type/i);
   });
 
-  it('is empty and required on k4all when the address cannot be read', () => {
+  it('is empty and required on k4all when the domain cannot be read', () => {
     const v = exposureView(NEW_EXPOSURE, onK4all({ k4all: k4allIngress({ k4all: true, ingresses: [] }) }));
     expect(v.choice.host).toBe('');
     expect(v.problems.host).toMatch(/type/i);
@@ -758,34 +812,56 @@ describe("the state of an Exposure's certificate", () => {
   });
 });
 
-describe('a nip.io host with an old address', () => {
-  const k4all = k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES });
+describe("a host under an older ingress domain", () => {
+  const k4all = k4allIngress({ k4all: true, clusterConfig: CLUSTER_CONFIG, ingresses: K4ALL_INGRESSES });
+  /* k4all after the admin chose a domain (k4all-operator#131); the ingress IP is still 192.0.2.10. */
+  const chosen = k4allIngress({ k4all: true, clusterConfig: clusterConfigWith({ ip: '192.0.2.10', domain: 'apps.example.com', className: 'traefik' }), ingresses: [] });
   const hosted = (host: string, className = 'traefik') =>
     storeExposures(STORE, [{ ...CAIRN_INGRESS, spec: { ...CAIRN_INGRESS.spec, ingressClassName: className, rules: [{ ...CAIRN_INGRESS.spec.rules[0], host }] } }])[0];
 
-  it("raises a warning when the address differs from k4all's ingress address, and proposes the host with the current one", () => {
+  it("raises a warning when the store's nip.io host is not under k4all's ingress domain, and proposes the host under it", () => {
     const stale = staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4all);
     expect(stale?.host).toBe('s3-test-store.192.0.2.10.nip.io');
-    expect(stale?.text).toMatch(/192\.0\.2\.9\b.*192\.0\.2\.10/);
+    expect(stale?.text).toMatch(/under 192\.0\.2\.9\.nip\.io, but k4all's ingress domain is now 192\.0\.2\.10\.nip\.io/);
     expect(stale?.text).toMatch(/does not change it on its own/);
   });
 
-  it('proposes the current address whatever the class', () => {
+  it('compares the host with the domain, not with an IP: a domain the admin chose makes the nip.io host stale, though the IP is the same', () => {
+    const stale = staleHost(hosted('s3-test-store.192.0.2.10.nip.io'), 'test-store', chosen);
+    expect(stale?.host).toBe('s3-test-store.apps.example.com');
+    expect(stale?.text).toMatch(/k4all's ingress domain is now apps\.example\.com/);
+    expect(staleHost(hosted('s3-test-store.apps.example.com'), 'test-store', chosen)).toBeNull();
+  });
+
+  it('reads the domain from the dashboard host with an older operator', () => {
+    expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4allIngress({ k4all: true, ingresses: K4ALL_INGRESSES }))?.host).toBe(
+      's3-test-store.192.0.2.10.nip.io'
+    );
+  });
+
+  it('proposes the host under the domain whatever the class', () => {
     expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io', 'nginx'), 'test-store', k4all)?.host).toBe('s3-test-store.192.0.2.10.nip.io');
   });
 
-  it("is quiet when the address is k4all's, when the address is unknown or off k4all", () => {
+  it("is quiet when the host is under k4all's ingress domain, when the domain is unknown or off k4all", () => {
     expect(staleHost(hosted('s3-test-store.192.0.2.10.nip.io'), 'test-store', k4all)).toBeNull();
     expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4allIngress({ k4all: true, ingresses: [] }))).toBeNull();
     expect(staleHost(hosted('s3-test-store.192.0.2.9.nip.io'), 'test-store', k4allIngress({ k4all: false, ingresses: [] }))).toBeNull();
   });
 
-  it('looks only at hosts of the form s3-<store>.<IPv4>.nip.io', () => {
-    for (const h of ['s3.example.org', 'tools.192.0.2.9.nip.io', 's3-other.192.0.2.9.nip.io', 's3-test-store.192.0.2.999.nip.io'])
-      expect(staleHost(hosted(h), 'test-store', k4all)).toBeNull();
+  it("looks only at the hosts Cairn proposed under an earlier domain of k4all's, s3-<store>.<IPv4>.nip.io: any other is a name of the admin's own", () => {
+    for (const h of [
+      's3.example.org',
+      's3-test-store.example.com',
+      'tools.192.0.2.9.nip.io',
+      's3-other.192.0.2.9.nip.io',
+      's3-test-store.192.0.2.999.nip.io',
+      's3-test-store.lab.192.0.2.9.nip.io',
+    ])
+      for (const ctx of [k4all, chosen]) expect(staleHost(hosted(h), 'test-store', ctx)).toBeNull();
   });
 
-  it('"Update host" opens Change with the current address, and Change moves only the host', () => {
+  it('"Update host" opens Change with the host under the domain, and Change moves only the host', () => {
     const x = hosted('s3-test-store.192.0.2.9.nip.io');
     const f = changeForm(x, staleHost(x, 'test-store', k4all)?.host);
     const after = exposureUpdate(x, exposureView(f, onK4all({ changing: x.ingress })).choice);

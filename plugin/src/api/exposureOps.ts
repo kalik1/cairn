@@ -17,6 +17,8 @@
  * cert-manager's issuers and Certificates are polled, and only once
  * discovery says the cert-manager.io group is served: without cert-manager
  * nothing is read and only the controller's certificate is offered.
+ * On k4all, the ClusterConfig is polled for the ingress domain and class
+ * the operator publishes, when the role may get it.
  */
 
 import React from 'react';
@@ -36,6 +38,7 @@ import {
   k4allIngress,
   removePlan,
 } from '../model/exposure';
+import { K4ALL_GROUP } from '../model/ownership';
 import { Obj } from '../model/types';
 import { ChangeOptions, previewChange } from '../ui/ChangeDialog';
 import { confirm } from '../ui/dialogs';
@@ -96,30 +99,52 @@ export function useCertificates(namespace: string, enabled: boolean): CertList {
   return React.useMemo(() => certList(on, s), [on, s]);
 }
 
+/* ------------------------------------------------ k4all's ClusterConfig */
+
+const K4ALL_CLUSTER_CONFIG = 'k4all-cluster-config';
+const CLUSTER_CONFIG_PATH = `/apis/${K4ALL_GROUP}/v1alpha1/clusterconfigs/${K4ALL_CLUSTER_CONFIG}`;
+
+/**
+ * k4all's ClusterConfig, every minute, for the ingress domain and class its
+ * status publishes (k4all-operator#129). Read only on k4all and once an
+ * access review allows the get. Null while unknown and when it cannot be
+ * read (no right, no such CRD or version, any error): the model then falls
+ * back as with an operator that does not publish them.
+ */
+function useK4allClusterConfig(k4all: boolean): Obj | null {
+  const allowed = useCanState(k4all ? { verb: 'get', group: K4ALL_GROUP, resource: 'clusterconfigs', name: K4ALL_CLUSTER_CONFIG } : null) === true;
+  return useKGet<Obj>(allowed ? CLUSTER_CONFIG_PATH : null, 60000).data ?? null;
+}
+
 /* -------------------------------------------------------- the context */
 
 /**
- * Every Ingress of the cluster, and k4all's ingress address and class read
- * from them (Headlamp's Ingress lives in another namespace): the one source
- * of both. Listed only for a user allowed to list Ingresses cluster-wide
- * (else `all` is null, as until read): with `always`, on any cluster (the
- * duplicate-host check); without, only on k4all (the stale host).
+ * Every Ingress of the cluster, and k4all's ingress domain and class: the
+ * one source of both. The domain and class come from the ClusterConfig's
+ * status, else from Headlamp's Ingress (another namespace) and `traefik`.
+ * Every Ingress is listed only for a user allowed to list them
+ * cluster-wide (else `all` is null, as until read): with `always`, on any
+ * cluster (the duplicate-host check); without, only on k4all while the
+ * status gives no domain (the stale host).
  */
 function useClusterIngresses(always: boolean): { all: Obj[] | null; k4all: K4allIngress } {
   const k4all = useK4all();
-  const on = useCanState(ingressAttrs('list')) === true && (always || k4all);
+  const clusterConfig = useK4allClusterConfig(k4all);
+  const published = React.useMemo(() => k4allIngress({ k4all, clusterConfig, ingresses: [] }).domain !== null, [k4all, clusterConfig]);
+  const on = useCanState(ingressAttrs('list')) === true && (always || (k4all && !published));
   const list = useAllIngresses(on);
   const all = on ? readItems(list) : null;
-  const ingress = React.useMemo(() => k4allIngress({ k4all, ingresses: all ?? [] }), [k4all, all]);
+  const ingress = React.useMemo(() => k4allIngress({ k4all, clusterConfig, ingresses: all ?? [] }), [k4all, clusterConfig, all]);
   return React.useMemo(() => ({ all, k4all: ingress }), [all, ingress]);
 }
 
 /**
  * What the Expose fields know about the cluster: its IngressClasses, k4all's
- * ingress address and class, every Ingress for the duplicate-host check,
+ * ingress domain and class, every Ingress for the duplicate-host check,
  * and cert-manager's issuers for the TLS choice. The cluster-wide list runs
  * only for a user allowed to list Ingresses cluster-wide; without it there
- * is no duplicate check, and on k4all no address (the host starts empty).
+ * is no duplicate check, and on k4all no domain unless the ClusterConfig's
+ * status gives it (the host starts empty otherwise).
  */
 export function useExposureContext(store: { name: string; namespace: string }): ExposureContext {
   const kube = useKube();
@@ -133,7 +158,7 @@ export function useExposureContext(store: { name: string; namespace: string }): 
   );
 }
 
-/** k4all's ingress address and class, for the stale-host check on the store page: every Ingress is listed only on k4all. */
+/** k4all's ingress domain and class, for the stale-host check on the store page: off k4all nothing is read. */
 export const useK4allIngress = (): K4allIngress => useClusterIngresses(false).k4all;
 
 /** The listed Ingress with its apiVersion and kind, which the API path needs (a list answer may omit them per item). */
