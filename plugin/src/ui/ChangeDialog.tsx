@@ -21,6 +21,7 @@ import { runOp } from '../api/activity';
 import { applyChange, ChangeOp } from '../api/apply';
 import { errorText } from '../api/client';
 import { cleanForDiff, diffLines, withContext } from '../model/diff';
+import { isBucketClass } from '../model/object';
 import { Obj } from '../model/types';
 import { openDialog } from './dialogs';
 import { Notice } from './kit';
@@ -52,11 +53,12 @@ export interface ChangeOptions {
 }
 
 /** Who turns the Kubernetes object into storage, in words; `op` the change made to it. */
-export function actorNote(o: { apiVersion?: string; kind?: string } | null | undefined, op?: ChangeOp): string {
+export function actorNote(o: { apiVersion?: string; kind?: string; provisioner?: string } | null | undefined, op?: ChangeOp): string {
   const g = (o?.apiVersion ?? '').split('/')[0];
   if (g === 'ceph.rook.io') return 'Rook applies it to Ceph.';
   if (g === 'objectbucket.io') return "Rook's bucket provisioner creates or removes the bucket.";
   if (g === 'snapshot.storage.k8s.io') return 'The CSI driver takes or removes the Ceph snapshot.';
+  if (g === 'storage.k8s.io' && isBucketClass(o as Obj)) return "Rook's bucket provisioner uses it for new bucket claims; existing buckets keep what they were made with.";
   if (g === 'storage.k8s.io') return 'The CSI driver uses it for new volumes; existing volumes keep what they were made with.';
   if (g === 'csi.ceph.io') return 'The Ceph-CSI operator applies it to the CSI drivers.';
   if (g === 'networking.k8s.io') return op === 'delete' ? 'The ingress controller of its class stops serving it.' : 'The ingress controller of its class serves it.';
