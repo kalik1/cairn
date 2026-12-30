@@ -1455,14 +1455,14 @@ describe('virtual-host style off while the store lists names of its own', () => 
 
   it("says RGW then refuses the Exposure's own host: the list stays set with the user's entry", () => {
     const p = changePlan(VHOST_STORE, vhost, choice, [VHOST_INGRESS]);
-    expect(p.steps[1].consequences.join('\n')).toMatch(/refuses the host of s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\)/);
+    expect(p.steps[1].consequences.join('\n')).toMatch(/refuses requests for s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\)/);
     expect(p.steps[0].consequences.join('\n')).toMatch(new RegExp(`${HOST.replace(/\./g, '\\.')} among them`));
   });
 
   it('says nothing of the kind once only the names of Cairn were listed', () => {
     const onlyCairn = { ...STORE, spec: { ...STORE.spec, hosting: { dnsNames: VHOST_NAMES } } };
     const p = changePlan(onlyCairn, vhost, choice, [VHOST_INGRESS]);
-    expect(p.steps.map(s => s.consequences.join('\n')).join('\n')).not.toMatch(/among them|refuses the host of/);
+    expect(p.steps.map(s => s.consequences.join('\n')).join('\n')).not.toMatch(/among them|RGW then refuses/);
   });
 });
 
@@ -1529,7 +1529,7 @@ describe("an Exposure's host missing from the store's accepted host names (hosti
 
   it("names each refused host of the store's other Exposures in a preview of the list", () => {
     const lines = dnsNamesConsequences(STORE, LISTED, [TWO_HOSTS_INGRESS]).join('\n');
-    expect(lines).toMatch(/refuses the host of s3\.example\.org \(Ingress s3-public\) and s3\.lab\.example\.org \(Ingress s3-public\)/);
+    expect(lines).toMatch(/refuses requests for s3\.example\.org \(Ingress s3-public\) and s3\.lab\.example\.org \(Ingress s3-public\): clients on them get errors until they are listed too/);
   });
 
   it('does not warn on a host the list names', () => {
@@ -1587,7 +1587,7 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
     expect(lines).toMatch(/s3\.example\.org, the host of the Ingress s3-public, joins the list/);
     expect(lines).toMatch(/restarts the gateways of test-store/);
     expect(lines).not.toMatch(/in-cluster names/);
-    expect(lines).toMatch(/refuses the host of s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\) and tools\.example\.org \(Ingress storage-tools\)/);
+    expect(lines).toMatch(/refuses requests for s3-test-store\.192\.0\.2\.10\.nip\.io \(Ingress s3-test-store\) and tools\.example\.org \(Ingress storage-tools\)/);
     expect(lines).not.toMatch(/\(Ingress s3-public\)/);
   });
 
@@ -1601,7 +1601,7 @@ describe("Add: the store's preview that lists an Exposure's host RGW refuses", (
     const both: Obj = { ...ADVERTISED_STORE, spec: { ...ADVERTISED_STORE.spec, hosting: { ...ADVERTISED_STORE.spec.hosting, dnsNames: ['s3.example.net'] } } };
     const lines = text(addHostStep(both, cairn, ingresses)?.consequences ?? []);
     expect(lines).toMatch(/\(and rook-ceph-rgw-test-store\.rook-ceph\.svc and s3\.example\.org, which Rook adds itself\)/);
-    expect(lines).toMatch(/refuses the host of tools\.example\.org \(Ingress storage-tools\):/);
+    expect(lines).toMatch(/refuses requests for tools\.example\.org \(Ingress storage-tools\): clients on it get errors until it is listed too/);
     expect(lines).not.toMatch(/\(Ingress s3-public\)/);
   });
 
