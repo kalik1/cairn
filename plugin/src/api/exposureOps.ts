@@ -109,11 +109,13 @@ const CLUSTER_CONFIG_PATH = `/apis/${K4ALL_GROUP}/v1alpha1/clusterconfigs/${K4AL
  * status publishes (k4all-operator#129). Read only on k4all and once an
  * access review allows the get. Null while unknown and when it cannot be
  * read (no right, no such CRD or version, any error): the model then falls
- * back as with an operator that does not publish them.
+ * back as with an operator that does not publish them. `answered`: the
+ * read, or the access review's "no", is in, so null is no longer "not yet".
  */
-function useK4allClusterConfig(k4all: boolean): Obj | null {
-  const allowed = useCanState(k4all ? { verb: 'get', group: K4ALL_GROUP, resource: 'clusterconfigs', name: K4ALL_CLUSTER_CONFIG } : null) === true;
-  return useKGet<Obj>(allowed ? CLUSTER_CONFIG_PATH : null, 60000).data ?? null;
+function useK4allClusterConfig(k4all: boolean): { clusterConfig: Obj | null; answered: boolean } {
+  const allowed = useCanState(k4all ? { verb: 'get', group: K4ALL_GROUP, resource: 'clusterconfigs', name: K4ALL_CLUSTER_CONFIG } : null);
+  const read = useKGet<Obj>(allowed ? CLUSTER_CONFIG_PATH : null, 60000);
+  return { clusterConfig: read.data ?? null, answered: allowed === false || read.loaded };
 }
 
 /* -------------------------------------------------------- the context */
@@ -124,14 +126,15 @@ function useK4allClusterConfig(k4all: boolean): Obj | null {
  * status, else from Headlamp's Ingress (another namespace) and `traefik`.
  * Every Ingress is listed only for a user allowed to list them
  * cluster-wide (else `all` is null, as until read): with `always`, on any
- * cluster (the duplicate-host check); without, only on k4all while the
- * status gives no domain (the stale host).
+ * cluster (the duplicate-host check); without, only on k4all once the
+ * ClusterConfig has answered and while its status gives no domain (the
+ * stale host).
  */
 function useClusterIngresses(always: boolean): { all: Obj[] | null; k4all: K4allIngress } {
   const k4all = useK4all();
-  const clusterConfig = useK4allClusterConfig(k4all);
+  const { clusterConfig, answered } = useK4allClusterConfig(k4all);
   const published = React.useMemo(() => k4allIngress({ k4all, clusterConfig, ingresses: [] }).domain !== null, [k4all, clusterConfig]);
-  const on = useCanState(ingressAttrs('list')) === true && (always || (k4all && !published));
+  const on = useCanState(ingressAttrs('list')) === true && (always || (k4all && answered && !published));
   const list = useAllIngresses(on);
   const all = on ? readItems(list) : null;
   const ingress = React.useMemo(() => k4allIngress({ k4all, clusterConfig, ingresses: all ?? [] }), [k4all, clusterConfig, all]);
@@ -144,11 +147,18 @@ function useClusterIngresses(always: boolean): { all: Obj[] | null; k4all: K4all
  * and cert-manager's issuers for the TLS choice. The cluster-wide list runs
  * only for a user allowed to list Ingresses cluster-wide; without it there
  * is no duplicate check, and on k4all no domain unless the ClusterConfig's
- * status gives it (the host starts empty otherwise).
+ * status gives it (the host starts empty otherwise). That list is polled:
+ * the Rook namespace's part comes from the watched list, so an Exposure
+ * just removed there no longer takes its host.
  */
 export function useExposureContext(store: { name: string; namespace: string }): ExposureContext {
   const kube = useKube();
-  const { all: allIngresses, k4all } = useClusterIngresses(true);
+  const { all, k4all } = useClusterIngresses(true);
+  const { ns, ingresses } = kube;
+  const allIngresses = React.useMemo(() => {
+    const watched = readItems(ingresses);
+    return all && watched ? [...all.filter(i => i.metadata.namespace !== ns), ...watched] : all;
+  }, [all, ns, ingresses]);
   const ic = kube.ingressClasses;
   const classes = ic.forbidden ? null : !ic.loaded ? 'loading' : ic.error ? 'failed' : ic.items;
   const { clusterIssuers, issuers } = useIssuers(store.namespace);

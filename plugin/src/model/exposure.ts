@@ -1139,7 +1139,8 @@ export function dnsNamesConsequences(before: Obj | null, after: Obj, ingresses: 
       ? `${before ? 'Afterwards RGW' : 'RGW'} accepts only these hosts and refuses requests for any other: ${words(names)}${added.length ? ` (and ${words(added)}, which Rook adds itself)` : ''}.`
       : `Afterwards no name is listed: RGW accepts requests for any host again.`,
     cluster.length && `The Service's in-cluster names are listed too, so apps inside the cluster keep reaching ${n} by them: ${words(cluster)}.`,
-    refused.length && `RGW then refuses the host of ${words(refused)}: clients on it get errors until it is listed too.`,
+    refused.length &&
+      `RGW then refuses requests for ${words(refused)}: clients on ${refused.length > 1 ? 'them get errors until they are' : 'it get errors until it is'} listed too.`,
   ].filter((l): l is string => !!l);
 }
 

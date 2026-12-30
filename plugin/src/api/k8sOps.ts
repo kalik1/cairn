@@ -23,33 +23,38 @@ export interface GetState<T = any> {
 
 const EMPTY: GetState = { data: null, error: null, loaded: false, missing: false, forbidden: false };
 
-/** Polls several API paths; one state per path. Paths may change between renders. */
+/**
+ * Polls several API paths; one state per path. Paths may change between
+ * renders. One failed poll keeps what the last one read; the second in a
+ * row is the error, without data. A 404 (gone) and a 403 (no longer
+ * allowed) are answers, not failed polls: the data goes at once.
+ */
 export function useKGets(paths: string[], intervalMs = 30000): Record<string, GetState> {
   const sig = paths.join('\n');
   const [state, setState] = React.useState<Record<string, GetState>>({});
   React.useEffect(() => {
     let alive = true;
     const list = sig ? sig.split('\n') : [];
+    const failed = new Set<string>();
     const load = () =>
       Promise.all(
         list.map(p =>
           kget(p).then(
-            data => [p, { data, error: null, loaded: true, missing: false, forbidden: false }] as const,
-            (e: any) =>
-              [
-                p,
-                {
-                  data: null,
-                  error: e?.message ?? String(e),
-                  loaded: true,
-                  missing: e?.status === 404,
-                  forbidden: e?.status === 403,
-                },
-              ] as const
+            data => {
+              failed.delete(p);
+              return { p, keep: false, s: { data, error: null, loaded: true, missing: false, forbidden: false } };
+            },
+            (e: any) => {
+              const missing = e?.status === 404;
+              const forbidden = e?.status === 403;
+              const keep = !missing && !forbidden && !failed.has(p);
+              failed.add(p);
+              return { p, keep, s: { data: null, error: e?.message ?? String(e), loaded: true, missing, forbidden } };
+            }
           )
         )
       ).then(rs => {
-        if (alive) setState(Object.fromEntries(rs));
+        if (alive) setState(prev => Object.fromEntries(rs.map(({ p, keep, s }) => [p, keep && prev[p]?.data ? prev[p] : s])));
       });
     load();
     const id = window.setInterval(() => document.visibilityState === 'visible' && load(), intervalMs);

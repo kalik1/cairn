@@ -131,6 +131,9 @@ export function Field({
   );
 }
 
+/** What is typed, as a number; NaN for an empty field and for text that is no number, which the forms' checks refuse. */
+const typed = (v: string): number => (v.trim() === '' || !isFinite(Number(v)) ? NaN : Number(v));
+
 export function NumField({
   label,
   value,
@@ -148,9 +151,10 @@ export function NumField({
   help?: React.ReactNode;
   unit?: string;
 }) {
-  const [txt, setTxt] = React.useState(String(value));
+  const [txt, setTxt] = React.useState(Number.isNaN(value) ? '' : String(value));
   React.useEffect(() => {
-    if (Number(txt) !== value) setTxt(String(value));
+    // NaN is what the user's own empty or unreadable text gives: that text stays.
+    if (!Object.is(typed(txt), value)) setTxt(Number.isNaN(value) ? '' : String(value));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
   return (
@@ -164,8 +168,7 @@ export function NumField({
       help={help}
       onChange={v => {
         setTxt(v);
-        const n = Number(v);
-        onChange(v.trim() === '' || !isFinite(n) ? NaN : Math.round(n));
+        onChange(Math.round(typed(v)));
       }}
     />
   );
